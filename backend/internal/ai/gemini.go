@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 
 	promptcontext "CommitIssues/internal/context"
@@ -73,7 +74,7 @@ func (g *GeminiResolver) ResolveCollision(ctx context.Context, collision semanti
 		// item under a single "contents" entry.
 		"contents": []map[string]any{
 			{"role": "user", "parts": []map[string]string{
-				{"text": promptCtx.Context},
+				{"text": wrapContextPrompt(promptCtx.Context)},
 				{"text": userPayload},
 			}},
 		},
@@ -83,11 +84,14 @@ func (g *GeminiResolver) ResolveCollision(ctx context.Context, collision semanti
 		},
 	}
 
-	bodyBytes, _ := json.Marshal(reqBody)
+	bodyBytes, marshalErr := json.Marshal(reqBody)
+	if marshalErr != nil {
+		return nil, NewError(CodeConfigInvalid, false, "failed to marshal Gemini request: %v", marshalErr)
+	}
 	// The key travels in a header, not the query string, so transport errors
 	// (url.Error embeds the URL) can never carry the credential.
-	url := g.BaseURL + "/models/" + g.Model + ":generateContent"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	endpointURL := g.BaseURL + "/models/" + url.PathEscape(g.Model) + ":generateContent"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, NewError(CodeConfigInvalid, false, "%v", err)
 	}

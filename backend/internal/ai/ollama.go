@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 
 	promptcontext "CommitIssues/internal/context"
@@ -105,21 +106,22 @@ func encodeCollisionPayload(collision semantic.DiffItem, format string) (string,
 	return sb.String(), nil
 }
 
-// sanitizeBoundary neutralizes any literal occurrences of our own boundary
-// tags inside untrusted code, so injected code cannot prematurely close a
-// <..._code> block and escape into instruction space.
+var boundaryTagRe = regexp.MustCompile(`(?i)<(/?\s*(?:conflict_data|file_name|base_code|ours_code|theirs_code|structured_payload|context)\b(?:[^>]*>)?)`)
+
+// sanitizeBoundary neutralizes any literal or case-variant occurrences of our
+// own boundary tags inside untrusted code or repository context, so injected
+// text cannot prematurely close a tag block and escape into instruction space.
 func sanitizeBoundary(s string) string {
-	for _, tag := range []string{
-		"<conflict_data>", "</conflict_data>",
-		"<file_name>", "</file_name>",
-		"<base_code>", "</base_code>",
-		"<ours_code>", "</ours_code>",
-		"<theirs_code>", "</theirs_code>",
-		"<structured_payload", "</structured_payload>",
-	} {
-		s = strings.ReplaceAll(s, tag, strings.ReplaceAll(strings.ReplaceAll(tag, "<", "&lt;"), ">", "&gt;"))
-	}
-	return s
+	return boundaryTagRe.ReplaceAllStringFunc(s, func(match string) string {
+		inner := strings.TrimPrefix(match, "<")
+		return "&lt;" + strings.ReplaceAll(inner, ">", "&gt;")
+	})
+}
+
+// wrapContextPrompt encloses repository prompt context in <context>...</context>
+// boundary tags matching the security instruction in the system prompt.
+func wrapContextPrompt(ctxText string) string {
+	return "<context>\n" + sanitizeBoundary(ctxText) + "\n</context>"
 }
 
 func resolveOpenAICompatible(ctx context.Context, client *http.Client, baseURL, model, authKey, secretKey string, collision semantic.DiffItem, promptCtx promptcontext.PromptContextIR, provider string, maxResponseSize int, payloadFormat string) (*AIResolutionResponse, error) {
@@ -139,7 +141,7 @@ func resolveOpenAICompatible(ctx context.Context, client *http.Client, baseURL, 
 		"temperature": 0.0,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPromptFor(payloadFormat)},
-			{"role": "user", "content": promptCtx.Context + "\n\n" + userPayload},
+			{"role": "user", "content": wrapContextPrompt(promptCtx.Context) + "\n\n" + userPayload},
 		},
 		"response_format": map[string]string{"type": "json_object"},
 	}

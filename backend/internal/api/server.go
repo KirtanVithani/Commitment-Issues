@@ -1,21 +1,59 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
 	ai "CommitIssues/internal/ai"
 	promptcontext "CommitIssues/internal/context"
 	"CommitIssues/internal/runstate"
+	semantic "CommitIssues/internal/semantic"
 	"CommitIssues/internal/suggestions"
 )
+
+// staticFS is set by SetStaticFS when the binary embeds the frontend.
+// When nil, the server falls back to serving from ../frontend/dist on disk.
+var staticFS fs.FS
+
+// SetStaticFS configures an embedded filesystem for the SPA.
+// Call this before StartGraphServer when the binary embeds the frontend.
+func SetStaticFS(fsys fs.FS) {
+	staticFS = fsys
+}
+
+// serveEmbeddedFile serves the file at path from the embedded filesystem,
+// returning true when it was served. Directories and missing files report
+// false so the caller can fall back to the SPA shell.
+func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, path string) bool {
+	f, err := fsys.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return false
+	}
+	http.ServeContent(w, r, path, info.ModTime(), bytes.NewReader(data))
+	return true
+}
 
 // RepositoryMetadata and SuggestionItem are aliases to their run-scoped
 // counterparts so the JSON shape stays identical while storage lives on the
@@ -50,11 +88,36 @@ const ShutdownTimeout = 10 * time.Second
 // setSecurityHeaders applies baseline defensive headers to every response.
 // The frontend is a static React SPA with no inline scripts beyond its built
 // bundles, so a strict-enough CSP improves XSS posture without breaking it.
+const maxJSONBodyBytes = 1 << 20 // 1 MiB limit for API JSON payloads
+
+// decodeJSONBody decodes a size-bounded JSON request body and writes an explicit
+// 413/400 error if reading or parsing fails.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE",
+				fmt.Sprintf("request body exceeds %d byte limit", maxJSONBodyBytes))
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid request body: "+err.Error())
+		return false
+	}
+	return true
+}
+
 func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-XSS-Protection", "0")
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
+			"img-src 'self' data:; font-src 'self' data:; "+
+			"connect-src 'self' http://localhost:* http://127.0.0.1:*; "+
+			"object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
 }
 
 // securityHeadersMiddleware wraps a handler with setSecurityHeaders.
@@ -65,26 +128,56 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// corsMiddleware applies the cross-origin policy for every API route.
-//
-// The frontend is commonly served from a different origin (Vite on :5173,
-// the static bundle on :8080, or a reverse proxy). Cross-origin POSTs with
-// Content-Type: application/json trigger a browser CORS preflight, so the
-// middleware must answer OPTIONS with 204 and the allowed methods/headers
-// BEFORE any handler runs. Without this, handlers that require a body (e.g.
-// graph inspection, prompt, compare, resolutions) would answer the preflight
-// with 400 and no CORS headers, and the browser would abort the real request.
+func isLoopbackOrigin(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// corsMiddleware restricts cross-origin browser requests strictly to loopback
+// origins (dev frontend/preview servers) and omits ACAO headers otherwise.
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		w.Header().Set("Access-Control-Max-Age", "600")
+		w.Header().Add("Vary", "Origin")
+		origin := r.Header.Get("Origin")
+		if isLoopbackOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "600")
+		}
 		if r.Method == http.MethodOptions {
 			// Preflight: no body, no handler dispatch.
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				fmt.Printf("API panic recovered on %s %s: %v\n%s\n", r.Method, r.URL.Path, rec, debug.Stack())
+				writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
+			}
+		}()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -97,7 +190,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 // The server shuts down gracefully when ctx is cancelled: it stops accepting
 // new connections and waits (bounded by ShutdownTimeout) for in-flight
 // requests to finish. Passing a nil ctx is treated as context.Background().
-func StartGraphServer(ctx context.Context, run *runstate.Run, history *runstate.History, addr string) {
+func StartGraphServer(ctx context.Context, run *runstate.Run, history *runstate.History, addr string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -109,9 +202,20 @@ func StartGraphServer(ctx context.Context, run *runstate.Run, history *runstate.
 	}
 
 	mux := NewHandler(run, history)
-	srv := &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 
-	fmt.Printf("listening on http://localhost%s\n", addr)
+	displayAddr := addr
+	if strings.HasPrefix(displayAddr, ":") {
+		displayAddr = "127.0.0.1" + displayAddr
+	}
+	fmt.Printf("listening on http://%s\n", displayAddr)
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- srv.ListenAndServe()
@@ -124,11 +228,15 @@ func StartGraphServer(ctx context.Context, run *runstate.Run, history *runstate.
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			fmt.Printf("Graph server shutdown error: %v\n", err)
+			return err
 		}
+		return nil
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Printf("Graph server error: %v\n", err)
+			return err
 		}
+		return nil
 	}
 }
 
@@ -148,36 +256,55 @@ func NewHandler(run *runstate.Run, history *runstate.History) http.Handler {
 
 	mux := http.NewServeMux()
 
-	staticPath := filepath.Join("..", "frontend", "dist")
-	if _, err := os.Stat(staticPath); err == nil {
-		fileServer := http.FileServer(http.Dir(staticPath))
-		fmt.Printf("Serving static files from %s\n", staticPath)
+	// Static frontend: prefer the embedded FS (set by SetStaticFS), fall back
+	// to the on-disk ../frontend/dist directory for development.
+	if staticFS != nil {
+		fmt.Println("Serving static files from embedded filesystem")
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found: "+r.URL.Path)
 				return
 			}
-
-			assetPath := filepath.Join(staticPath, filepath.Clean(r.URL.Path))
-			if r.URL.Path != "/" {
-				if info, statErr := os.Stat(assetPath); statErr == nil && !info.IsDir() {
-					fileServer.ServeHTTP(w, r)
-					return
-				}
+			// Serve any real asset directly; route all other paths to the SPA
+			// shell. Serving index.html through http.FileServer is avoided on
+			// purpose: net/http redirects any .../index.html URL to "./",
+			// which would loop for the SPA root.
+			if serveEmbeddedFile(w, r, staticFS, strings.TrimPrefix(r.URL.Path, "/")) {
+				return
 			}
-
-			http.ServeFile(w, r, filepath.Join(staticPath, "index.html"))
+			serveEmbeddedFile(w, r, staticFS, "index.html")
 		})
 	} else {
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			fmt.Fprint(w, "CommitIssues Graph Server running. Use /api endpoints or build the frontend into ../frontend/dist.")
-		})
+		staticPath := filepath.Join("..", "frontend", "dist")
+		if _, err := os.Stat(staticPath); err == nil {
+			fileServer := http.FileServer(http.Dir(staticPath))
+			fmt.Printf("Serving static files from %s\n", staticPath)
+			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found: "+r.URL.Path)
+					return
+				}
+
+				assetPath := filepath.Join(staticPath, filepath.Clean(r.URL.Path))
+				if r.URL.Path != "/" {
+					if info, statErr := os.Stat(assetPath); statErr == nil && !info.IsDir() {
+						fileServer.ServeHTTP(w, r)
+						return
+					}
+				}
+
+				http.ServeFile(w, r, filepath.Join(staticPath, "index.html"))
+			})
+		} else {
+			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, "CommitIssues Graph Server running. Use /api endpoints or build the frontend into ../frontend/dist.")
+			})
+		}
 	}
 
 	mux.HandleFunc("/api/repository", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
 		// CacheStats is surfaced alongside repository metadata so operators can
 		// observe AST cache hit/miss behaviour without an extra endpoint.
 		writeJSON(w, http.StatusOK, struct {
@@ -188,12 +315,22 @@ func NewHandler(run *runstate.Run, history *runstate.History) http.Handler {
 	})
 
 	mux.HandleFunc("/api/graph", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
 		writeJSON(w, http.StatusOK, standardResponse{Success: true, Message: "", Data: run.MergedGraphDTO()})
 	})
 
+	mux.HandleFunc("/api/graph/repo", func(w http.ResponseWriter, r *http.Request) {
+		meta := run.GetRepositoryMetadata()
+		repoGraph, ok := run.GetRepoGraph(meta.Path)
+		if !ok {
+			repoGraph, _ = run.GetRepoGraph("")
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Success bool               `json:"success"`
+			Data    semantic.RepoGraph `json:"data"`
+		}{Success: true, Data: repoGraph})
+	})
+
 	mux.HandleFunc("/api/analysis", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
 		file := r.URL.Query().Get("file")
 		if file != "" {
 			analysis, ok := run.FindAnalysis(file)
@@ -217,13 +354,12 @@ func NewHandler(run *runstate.Run, history *runstate.History) http.Handler {
 	})
 
 	mux.HandleFunc("/api/prompt", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-
 		file := r.URL.Query().Get("file")
 		if r.Method == http.MethodPost {
 			var body struct {
 				File string `json:"file"`
 			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 			if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.File != "" {
 				file = body.File
 			}
@@ -246,12 +382,10 @@ func NewHandler(run *runstate.Run, history *runstate.History) http.Handler {
 	})
 
 	mux.HandleFunc("/api/suggestions", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
 		handleSuggestions(w, r, run, history)
 	})
 
 	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
 		writeJSON(w, http.StatusOK, historyResponse{
 			Success: true,
 			Data:    history.List(),
@@ -275,7 +409,7 @@ func NewHandler(run *runstate.Run, history *runstate.History) http.Handler {
 	// Phase 5B: git ref listing for the compare tab's autocomplete.
 	registerGitRefHandlers(mux, run)
 
-	return corsMiddleware(securityHeadersMiddleware(mux))
+	return recoverMiddleware(corsMiddleware(securityHeadersMiddleware(mux)))
 }
 
 // handleSuggestions generates run-scoped AI suggestions using the

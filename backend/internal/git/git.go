@@ -149,17 +149,17 @@ func FindGitRepositoryRoots(ctx context.Context, rootDir string) ([]string, erro
 		}
 
 		if path != rootDir {
-			gitDir := filepath.Join(path, ".git")
-			info, statErr := os.Stat(gitDir)
-			if statErr == nil && info.IsDir() {
+			gitPath := filepath.Join(path, ".git")
+			isRepo, statErr := isGitEntry(gitPath)
+			if statErr != nil {
+				return fmt.Errorf("failed to inspect git marker %s while searching for repository roots: %w", gitPath, statErr)
+			}
+			if isRepo {
 				if _, exists := seen[path]; !exists {
 					seen[path] = struct{}{}
 					repoRoots = append(repoRoots, path)
 				}
 				return filepath.SkipDir
-			}
-			if statErr != nil && !os.IsNotExist(statErr) {
-				return fmt.Errorf("failed to stat git directory %s while searching for repository roots: %w", gitDir, statErr)
 			}
 		}
 
@@ -172,13 +172,13 @@ func FindGitRepositoryRoots(ctx context.Context, rootDir string) ([]string, erro
 	// Check whether rootDir itself is a repository root. We already checked
 	// the context above, so a stat permission/error here is a real discovery
 	// failure and must be surfaced.
-	if info, err := os.Stat(filepath.Join(rootDir, ".git")); err == nil && info.IsDir() {
+	if isRepo, err := isGitEntry(filepath.Join(rootDir, ".git")); err == nil && isRepo {
 		if _, exists := seen[rootDir]; !exists {
 			seen[rootDir] = struct{}{}
 			repoRoots = append([]string{rootDir}, repoRoots...)
 		}
-	} else if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("failed to stat git directory %s while searching for repository roots: %w", filepath.Join(rootDir, ".git"), err)
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to inspect git marker %s while searching for repository roots: %w", filepath.Join(rootDir, ".git"), err)
 	}
 
 	if len(repoRoots) == 0 {
@@ -189,12 +189,12 @@ func FindGitRepositoryRoots(ctx context.Context, rootDir string) ([]string, erro
 		// Walk up the directory tree looking for a repository root. Permission or
 		// filesystem failures here are real discovery problems.
 		for {
-			gitDir := filepath.Join(curr, ".git")
-			if info, statErr := os.Stat(gitDir); statErr == nil && info.IsDir() {
+			gitPath := filepath.Join(curr, ".git")
+			if isRepo, statErr := isGitEntry(gitPath); statErr == nil && isRepo {
 				repoRoots = append(repoRoots, curr)
 				break
-			} else if statErr != nil && !os.IsNotExist(statErr) {
-				return nil, fmt.Errorf("failed to stat git directory %s while searching for repository roots: %w", gitDir, statErr)
+			} else if statErr != nil {
+				return nil, fmt.Errorf("failed to inspect git marker %s while searching for repository roots: %w", gitPath, statErr)
 			}
 			parent := filepath.Dir(curr)
 			if parent == curr {
@@ -217,9 +217,39 @@ const maxConflictScanBytes = 4 * 1024 * 1024 // 4 MB
 // conflictedFileExtensions lists the extensions scanned for inline conflict
 // markers when the Git index reports no unmerged entries.
 var conflictedFileExtensions = map[string]struct{}{
-	".js": {}, ".jsx": {}, ".ts": {}, ".tsx": {}, ".go": {}, ".py": {},
-	".java": {}, ".c": {}, ".cpp": {}, ".cs": {}, ".php": {}, ".rb": {},
-	".json": {}, ".md": {}, ".txt": {}, ".html": {}, ".css": {},
+	".js": {}, ".jsx": {}, ".mjs": {}, ".cjs": {},
+	".ts": {}, ".tsx": {}, ".mts": {}, ".cts": {},
+	".go": {}, ".py": {}, ".rs": {}, ".kt": {}, ".kts": {}, ".swift": {}, ".dart": {}, ".scala": {},
+	".java": {}, ".c": {}, ".cc": {}, ".cpp": {}, ".cxx": {}, ".h": {}, ".hh": {}, ".hpp": {}, ".hxx": {},
+	".cs": {}, ".php": {}, ".rb": {}, ".sh": {}, ".bash": {}, ".sql": {},
+	".json": {}, ".yaml": {}, ".yml": {}, ".toml": {}, ".xml": {}, ".md": {}, ".mdx": {}, ".txt": {},
+	".html": {}, ".css": {}, ".scss": {}, ".vue": {}, ".svelte": {},
+}
+
+// isGitEntry reports whether gitPath is a ".git" directory or a worktree/submodule
+// ".git" pointer file beginning with "gitdir:".
+func isGitEntry(gitPath string) (bool, error) {
+	info, err := os.Stat(gitPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if info.IsDir() {
+		return true, nil
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	f, err := os.Open(gitPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	return strings.HasPrefix(strings.TrimSpace(string(buf[:n])), "gitdir:"), nil
 }
 
 // GetConflictedFiles returns the deterministically sorted list of files that
@@ -613,7 +643,10 @@ func ExtractConflictVersions(ctx context.Context, repoDir, filename string) (Con
 		return ConflictData{}, err
 	}
 
-	cleanFilename := strings.TrimSpace(filename)
+	cleanFilename := filepath.ToSlash(strings.TrimSpace(filename))
+	if err := validateGitArg("file", cleanFilename); err != nil {
+		return ConflictData{}, err
+	}
 
 	unmerged, listErr := listUnmerged(ctx, repoDir)
 	if listErr != nil {

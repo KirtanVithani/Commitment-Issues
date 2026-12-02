@@ -3,9 +3,11 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -120,10 +122,32 @@ var serveCmd = &cobra.Command{
 			run.SetCacheStats(cfg.ASTCache.Stats())
 		}
 
-		fmt.Printf("🚀 Starting Graph Server on http://localhost%s\n", port)
-		api.StartGraphServer(ctx, run, history, port)
-		return nil
+		listenAddr := normalizeListenAddr(port)
+		fmt.Printf("🚀 Starting Graph Server on http://%s\n", listenAddr)
+		if embeddedFS != nil {
+			api.SetStaticFS(embeddedFS)
+		}
+		return api.StartGraphServer(ctx, run, history, listenAddr)
 	},
+}
+
+// normalizeListenAddr defaults bare port strings (":8080" or "8080") to
+// loopback ("127.0.0.1:8080") so the local companion server is never exposed to
+// the network unless the caller explicitly specifies an interface host.
+func normalizeListenAddr(raw string) string {
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return "127.0.0.1:8080"
+	}
+	if strings.HasPrefix(addr, ":") {
+		return "127.0.0.1" + addr
+	}
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		if !strings.Contains(addr, ":") {
+			return "127.0.0.1:" + addr
+		}
+	}
+	return addr
 }
 
 // collisionCountFor counts the analyzed collisions of one repository.

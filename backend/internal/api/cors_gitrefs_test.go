@@ -41,8 +41,8 @@ func TestAPI_CORSPreflight(t *testing.T) {
 			if rr.Code != http.StatusNoContent {
 				t.Fatalf("expected 204 for OPTIONS %s, got %d (body %q)", path, rr.Code, rr.Body.String())
 			}
-			if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "*" {
-				t.Errorf("missing Access-Control-Allow-Origin on %s: %q", path, got)
+			if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+				t.Errorf("unexpected Access-Control-Allow-Origin on %s: %q", path, got)
 			}
 			if got := rr.Header().Get("Access-Control-Allow-Methods"); got == "" {
 				t.Errorf("missing Access-Control-Allow-Methods on %s", path)

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -20,16 +19,15 @@ import (
 //	collapse?id=N -> the graph without the node's downstream closure
 func registerGraphInspectHandlers(mux *http.ServeMux, run *runstate.Run) {
 	handle := func(w http.ResponseWriter, r *http.Request, mode string) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-
 		nodeID := r.URL.Query().Get("id")
 		if nodeID == "" && r.Method == http.MethodPost {
 			var body struct {
 				ID string `json:"id"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-				nodeID = strings.TrimSpace(body.ID)
+			if !decodeJSONBody(w, r, &body) {
+				return
 			}
+			nodeID = strings.TrimSpace(body.ID)
 		}
 		if nodeID == "" {
 			writeError(w, http.StatusBadRequest, "MISSING_NODE_ID", "query parameter id is required")

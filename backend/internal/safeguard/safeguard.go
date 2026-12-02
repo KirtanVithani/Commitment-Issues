@@ -64,13 +64,22 @@ func VerifyRepository(repoRoot string) (string, error) {
 // resolution) matches the current canonical root provided by the caller.
 // Returns CodeRepositoryMismatch on mismatch.
 func VerifyRepositoryIdentity(storedRoot, currentRoot string) error {
-	// Canonicalize both sides for a fair comparison.
-	a, _ := filepath.Abs(storedRoot)
-	b, _ := filepath.Abs(currentRoot)
-	// Normalize separators on Windows so "C:\foo" == "C:/foo".
+	// Canonicalize both sides (resolving symlinks when present) for a fair comparison.
+	a, err := fileutil.ResolveCanonicalPath(storedRoot)
+	if err != nil || a == "" {
+		a, _ = filepath.Abs(storedRoot)
+	}
+	b, err := fileutil.ResolveCanonicalPath(currentRoot)
+	if err != nil || b == "" {
+		b, _ = filepath.Abs(currentRoot)
+	}
 	a = filepath.Clean(a)
 	b = filepath.Clean(b)
-	if a != b {
+	equal := a == b
+	if !equal && runtime.GOOS == "windows" {
+		equal = strings.EqualFold(a, b)
+	}
+	if !equal {
 		return safeErr(resolutions.CodeRepositoryMismatch,
 			"stored repository %q does not match current repository %q", storedRoot, currentRoot)
 	}

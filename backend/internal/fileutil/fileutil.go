@@ -112,9 +112,67 @@ func RegionContextHashesForFile(absPath string) (contentHash string, regionHashe
 	return contentHash, regionHashes, nil
 }
 
+// IsWithinRoot reports whether target is inside or equal to root using
+// path-relative semantics (supporting filesystem/drive roots like "/" and "C:\")
+// and case-insensitive comparison on Windows.
+func IsWithinRoot(root, target string) bool {
+	r := filepath.Clean(root)
+	t := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		r = strings.ToLower(r)
+		t = strings.ToLower(t)
+	}
+	rel, err := filepath.Rel(r, t)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+// ResolveCanonicalPath returns the cleaned absolute path of p, resolving any
+// symlinks along the existing ancestor chain so targets that do not exist yet
+// still catch escaping symlinked parent directories. Dangling or unreadable
+// symlinks fail closed with an error.
+func ResolveCanonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		return filepath.Clean(resolved), nil
+	} else if info, lErr := os.Lstat(abs); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("fileutil: cannot resolve symlink %q: %w", abs, evalErr)
+	}
+
+	curr := abs
+	var parts []string
+	for {
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return abs, nil
+		}
+		parts = append(parts, filepath.Base(curr))
+		if res, pErr := filepath.EvalSymlinks(parent); pErr == nil {
+			out := res
+			for i := len(parts) - 1; i >= 0; i-- {
+				out = filepath.Join(out, parts[i])
+			}
+			return filepath.Clean(out), nil
+		} else if info, lErr := os.Lstat(parent); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("fileutil: cannot resolve parent symlink %q: %w", parent, pErr)
+		}
+		curr = parent
+	}
+}
+
 // AbsFilePath returns the absolute path of a repository-relative file,
-// verifying it stays inside repoRoot. Returns an error for path traversal,
-// Windows drive escapes, or other unsafe paths.
+// verifying it stays inside repoRoot (including drive roots and symlinks).
+// Returns an error for path traversal, Windows drive escapes, or other unsafe paths.
 func AbsFilePath(repoRoot, relFile string) (string, error) {
 	// Reject obviously unsafe inputs before Join.
 	if strings.ContainsAny(relFile, "\x00") {
@@ -125,14 +183,27 @@ func AbsFilePath(repoRoot, relFile string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("fileutil: cannot resolve repo root %q: %w", repoRoot, err)
 	}
+	absRepo = filepath.Clean(absRepo)
 
 	joined := filepath.Join(absRepo, relFile)
 	cleaned := filepath.Clean(joined)
 
-	// Ensure the result is still inside the repository root.
-	if !strings.HasPrefix(cleaned, absRepo+string(filepath.Separator)) &&
-		cleaned != absRepo {
+	// Ensure the lexical path stays inside the repository root (works for "/" and "C:\").
+	if !IsWithinRoot(absRepo, cleaned) {
 		return "", fmt.Errorf("fileutil: path %q escapes repository root %q", relFile, absRepo)
+	}
+
+	// Ensure symlinks along repo or target cannot resolve outside the canonical root.
+	canonRepo, err := ResolveCanonicalPath(absRepo)
+	if err != nil {
+		return "", fmt.Errorf("fileutil: cannot resolve canonical repo root %q: %w", repoRoot, err)
+	}
+	canonTarget, err := ResolveCanonicalPath(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("fileutil: path %q cannot be safely resolved: %w", relFile, err)
+	}
+	if !IsWithinRoot(canonRepo, canonTarget) {
+		return "", fmt.Errorf("fileutil: path %q escapes repository root %q via symlink", relFile, absRepo)
 	}
 
 	return cleaned, nil

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"CommitIssues/internal/cache"
 	"CommitIssues/internal/fileutil"
@@ -241,14 +243,32 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 		Files:                 make([]FileComparison, 0, len(logicalFiles)),
 	}
 
-	// 4. Analyze each file without touching the working tree
-	for _, fv := range logicalFiles {
+	// 4. Analyze each file without touching the working tree — parallel bounded pool.
+	workerCount := runtime.NumCPU() * 2
+	if workerCount > 16 {
+		workerCount = 16
+	}
+	sem := make(chan struct{}, workerCount)
+	results := make([]FileComparison, len(logicalFiles))
+	var wg sync.WaitGroup
+	for i, fv := range logicalFiles {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		comp := compareFile(ctx, astCache, repo1, repo2, baseSha, oursSha, theirsSha, fv, mergeBaseResolved)
-		result.Files = append(result.Files, comp)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, fv fileVersions) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[idx] = compareFile(ctx, astCache, repo1, repo2, baseSha, oursSha, theirsSha, fv, mergeBaseResolved)
+		}(i, fv)
+	}
+	wg.Wait()
 
+	result.Files = results
+
+	// Accumulate summary counters after all goroutines finish.
+	for _, comp := range result.Files {
 		switch comp.Status {
 		case StatusOursOnly:
 			result.Summary.OursOnly++

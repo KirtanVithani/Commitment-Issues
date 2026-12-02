@@ -76,7 +76,7 @@ func debugPrintf(format string, args ...interface{}) {
 
 // ResolveScanRoot resolves a user-supplied path to a scan root directory.
 func ResolveScanRoot(argPath string) string {
-	if argPath != "" {
+	if argPath != "" && argPath != "." {
 		if filepath.IsAbs(argPath) {
 			return argPath
 		}
@@ -97,6 +97,18 @@ func ResolveScanRoot(argPath string) string {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return "."
+	}
+	// Walk up to find git repository root or project root.
+	curr := cwd
+	for {
+		if info, err := os.Stat(filepath.Join(curr, ".git")); err == nil && info.IsDir() {
+			return curr
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			break
+		}
+		curr = parent
 	}
 	if _, err := os.Stat(filepath.Join(cwd, "go.mod")); err == nil {
 		return filepath.Dir(cwd)
@@ -254,6 +266,20 @@ func ProcessRepository(ctx context.Context, run *runstate.Run, repoRoot string, 
 			result.Failed = append(result.Failed, outcome)
 		} else {
 			result.Succeeded = append(result.Succeeded, outcome)
+		}
+	}
+
+	if run != nil {
+		analyses := run.AnalysesFor(repoRoot)
+		if len(analyses) > 0 {
+			fileASTs := make(map[string]parser.ASTContext, len(analyses))
+			for _, a := range analyses {
+				fileASTs[a.File] = a.OurAST
+			}
+			table := semantic.BuildRepoSymbolTable(fileASTs)
+			repoGraph := semantic.BuildRepoGraph(fileASTs)
+			run.RegisterSymbolTable(repoRoot, table)
+			run.RegisterRepoGraph(repoRoot, repoGraph)
 		}
 	}
 
@@ -493,6 +519,7 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 		res, aiErr := ai.ResolveCollisionWithRetry(ctx, aiConfig, resolver, collision, promptCtx)
 		duration := formatDuration(time.Since(collisionStart))
 
+		var cachedVerification *verification.Result
 		if run != nil {
 			analysis, _ := run.GetAnalysis(repoRoot, targetFile)
 			region, hasRegion := git.MatchConflictRegion(analysis.ConflictRegions, collision.Line, collision.OurContent, collision.TheirContent, collision.BaseContent)
@@ -531,7 +558,8 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 				// Verification needs the FULL proposed file (not the bare snippet)
 				// so its syntax check parses real code instead of an isolated
 				// fragment; build it by splicing the replacement into the region.
-				verificationRes := verification.Evaluate(targetFile, proposedFileFor(absFilePath, region, res.SuggestedCode), region)
+				verificationRes := verification.EvaluateReplacement(targetFile, res.SuggestedCode, proposedFileFor(absFilePath, region, res.SuggestedCode), region)
+				cachedVerification = &verificationRes
 				item.Verification = &verificationRes
 				if verificationRes.Status == verification.StatusNeedsReview {
 					item.Status = runstate.StatusManualReview
@@ -585,13 +613,18 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 		// region is matched from the stored analysis when one exists; an empty
 		// region short-circuits the content-size sanity checks. The full proposed
 		// file is built so the syntax check is meaningful.
-		verificationRegion := git.ConflictRegion{}
-		if run != nil {
-			if analysis, ok := run.GetAnalysis(repoRoot, targetFile); ok {
-				verificationRegion, _ = git.MatchConflictRegion(analysis.ConflictRegions, collision.Line, collision.OurContent, collision.TheirContent, collision.BaseContent)
+		var verificationRes verification.Result
+		if cachedVerification != nil {
+			verificationRes = *cachedVerification
+		} else {
+			verificationRegion := git.ConflictRegion{}
+			if run != nil {
+				if analysis, ok := run.GetAnalysis(repoRoot, targetFile); ok {
+					verificationRegion, _ = git.MatchConflictRegion(analysis.ConflictRegions, collision.Line, collision.OurContent, collision.TheirContent, collision.BaseContent)
+				}
 			}
+			verificationRes = verification.EvaluateReplacement(targetFile, res.SuggestedCode, proposedFileFor(absFilePath, verificationRegion, res.SuggestedCode), verificationRegion)
 		}
-		verificationRes := verification.Evaluate(targetFile, proposedFileFor(absFilePath, verificationRegion, res.SuggestedCode), verificationRegion)
 		debugPrintf("[analyze] file %s: collision %d/%d resolved in %s (local verification score=%d%%)\n", targetFile, i+1, len(smartDiff.Collisions), duration, verificationRes.Score)
 		fmt.Fprintf(buf, "     ✓ Resolved (Local Verification Score: %d%%)\n", verificationRes.Score)
 		fmt.Fprintf(buf, "       Explanation: %s\n", res.Explanation)

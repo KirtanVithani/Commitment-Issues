@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { API_BASE, fetchJson, isAbort } from '../lib/api'
 import Highlight from '../components/Highlight'
@@ -177,7 +177,13 @@ function Suggestions() {
         throw new Error(payload?.error?.message || payload?.error?.code || 'Preview failed')
       }
       setResolutionsMap((prev) => ({ ...prev, [resId]: payload.data }))
-      setItemAction(resId, { inFlight: null, diffOpen: true, error: null })
+      setItemAction(resId, {
+        inFlight: null,
+        diffOpen: true,
+        error: null,
+        proposedContent: payload.proposedContent || null,
+        regionResolutionIds: Array.isArray(payload.regionResolutionIds) ? payload.regionResolutionIds : null,
+      })
       return true
     } catch (err) {
       setItemAction(resId, { inFlight: null, error: err.message })
@@ -230,7 +236,26 @@ function Suggestions() {
       if (!resp.ok || !payload?.success) {
         throw new Error(payload?.error?.message || payload?.error?.code || 'Apply failed')
       }
-      setResolutionsMap((prev) => ({ ...prev, [resId]: payload.data.resolution }))
+      const appliedRes = payload.data
+      const siblingIDs = Array.isArray(payload.appliedResolutionIds) ? payload.appliedResolutionIds : []
+      setResolutionsMap((prev) => {
+        const next = { ...prev }
+        if (appliedRes) {
+          next[resId] = appliedRes
+        }
+        for (const siblingID of siblingIDs) {
+          if (siblingID && siblingID !== resId && next[siblingID]) {
+            next[siblingID] = {
+              ...next[siblingID],
+              status: 'applied',
+              approvalStatus: 'approved',
+              validationStatus: appliedRes?.validationStatus || next[siblingID].validationStatus,
+              postApplyHash: payload.postApplyHash || appliedRes?.postApplyHash || next[siblingID].postApplyHash,
+            }
+          }
+        }
+        return next
+      })
       setItemAction(resId, { inFlight: null, error: null })
     } catch (err) {
       setItemAction(resId, { inFlight: null, error: err.message })
@@ -290,35 +315,55 @@ function Suggestions() {
     .map((item) => item)
     .filter((item) => (item.resolutionId || '') && item.status !== 'failed')
 
+  const keyStateRef = useRef(null)
+  useEffect(() => {
+    keyStateRef.current = {
+      actionable,
+      selectedIndex,
+      resolutionsMap,
+      actionState,
+      handleApprove,
+      handlePreview,
+      handleApply,
+    }
+  })
+
   useEffect(() => {
     const onKeyDown = (event) => {
       const target = event.target
       const tag = target?.tagName?.toLowerCase()
-      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable ||
+        target?.closest?.('button, a, [role="button"], [role="tab"]')
+      ) {
         return
       }
-      if (actionable.length === 0) return
-      const clamped = Math.min(selectedIndex, actionable.length - 1)
-      const item = actionable[clamped]
+      const state = keyStateRef.current
+      if (!state || state.actionable.length === 0) return
+      const clamped = Math.min(state.selectedIndex, state.actionable.length - 1)
+      const item = state.actionable[clamped]
       const resId = item.resolutionId
-      const resolution = resolutionsMap[resId] || null
-      const actions = actionState[resId] || {}
+      const resolution = state.resolutionsMap[resId] || null
+      const actions = state.actionState[resId] || {}
 
       switch (event.key) {
         case 'j':
         case 'ArrowDown':
           event.preventDefault()
-          setSelectedIndex((prev) => (prev + 1) % actionable.length)
+          setSelectedIndex((prev) => (prev + 1) % state.actionable.length)
           break
         case 'k':
         case 'ArrowUp':
           event.preventDefault()
-          setSelectedIndex((prev) => (prev - 1 + actionable.length) % actionable.length)
+          setSelectedIndex((prev) => (prev - 1 + state.actionable.length) % state.actionable.length)
           break
         case 'a':
           if (actions.inFlight) return
           event.preventDefault()
-          handleApprove(item, resId)
+          state.handleApprove(item, resId)
           break
         case 'p':
           if (actions.inFlight) return
@@ -326,13 +371,13 @@ function Suggestions() {
           if (resolution?.previewDiff && actions.diffOpen) {
             setItemAction(resId, { diffOpen: false })
           } else {
-            handlePreview(item, resId)
+            state.handlePreview(item, resId)
           }
           break
         case 'Enter':
           if (actions.inFlight) return
           event.preventDefault()
-          handleApply(item, resId)
+          state.handleApply(item, resId)
           break
         default:
           break
@@ -340,7 +385,7 @@ function Suggestions() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  })
+  }, [])
 
   const hasPartialFailure = Boolean(meta && meta.failed > 0)
   const canRetry = Boolean(meta && (meta.retryable || hasPartialFailure))
@@ -362,6 +407,17 @@ function Suggestions() {
   }
 
   if (error) {
+    if (error.code === 'ANALYSIS_NOT_FOUND') {
+      return (
+        <div className="suggestions-page">
+          <div className="suggestions-header">
+            <h1>Resolution Suggestions</h1>
+            {file && <p className="suggestions-file-label">Filtered to: <code>{file}</code></p>}
+          </div>
+          <div className="empty-state">No conflict suggestions available for this repository.</div>
+        </div>
+      )
+    }
     return (
       <div className="suggestions-page">
         <div className="suggestions-header">
@@ -574,13 +630,13 @@ function Suggestions() {
 
               {/* ACTION IN-FLIGHT OR ERROR FEEDBACK */}
               {actionErr && !isStaleError && (
-                <div className="suggestion-action-error">
+                <div className="resolution-error-banner">
                   <AlertTriangle size={14} />
                   <span><strong>Action Failed:</strong> {actionErr}</span>
                 </div>
               )}
 
-              <div className="ai-suggestion-body">
+              <div className="ai-suggestion-content">
                 {item.status === 'failed' ? (
                   <div className="suggestion-failed-box">
                     <strong>Suggestion generation failed for this collision:</strong>
@@ -608,7 +664,7 @@ function Suggestions() {
                               setItemAction(resId, {
                                 editing: opening,
                                 draft: opening
-                                  ? (itemActions.draft ?? item.resolution?.suggested_code ?? '')
+                                  ? (itemActions.draft ?? resolution?.replacement ?? item.resolution?.suggested_code ?? '')
                                   : itemActions.draft,
                               })
                             }}
@@ -624,11 +680,11 @@ function Suggestions() {
                           <textarea
                             className="resolution-edit-area"
                             spellCheck={false}
-                            value={itemActions.draft ?? item.resolution?.suggested_code ?? ''}
+                            value={itemActions.draft ?? resolution?.replacement ?? item.resolution?.suggested_code ?? ''}
                             onChange={(e) => setItemAction(resId, { draft: e.target.value })}
                             rows={Math.min(
                               20,
-                              Math.max(6, (itemActions.draft ?? item.resolution?.suggested_code ?? '').split('\n').length + 1),
+                              Math.max(6, (itemActions.draft ?? resolution?.replacement ?? item.resolution?.suggested_code ?? '').split('\n').length + 1),
                             )}
                           />
                           <div className="resolution-edit-actions">
@@ -649,7 +705,7 @@ function Suggestions() {
                           </div>
                         </div>
                       ) : (
-                        <pre><Highlight code={item.resolution?.suggested_code || 'No suggested code available.'} language={languageForFile(item.file)} /></pre>
+                        <pre><Highlight code={resolution?.replacement || item.resolution?.suggested_code || 'No suggested code available.'} language={languageForFile(item.file)} /></pre>
                       )}
                     </div>
 
@@ -702,7 +758,7 @@ function Suggestions() {
                   <button
                     type="button"
                     className="action-btn preview-btn"
-                    disabled={Boolean(inFlight) || isApplied || isStale || isManualReview}
+                    disabled={Boolean(inFlight) || isApplied || isReverted || isStale || isManualReview}
                     onClick={() => {
                       if (resolution?.previewDiff && itemActions.diffOpen) {
                         setItemAction(resId, { diffOpen: false })

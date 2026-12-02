@@ -78,7 +78,7 @@ function Navbar({ toggleSidebar, sidebarOpen }) {
                                 <span>{currentBranch || 'branch'}</span>
                             </div>
                         </li>
-                        {incomingBranch && (
+                        {incomingBranch && incomingBranch !== 'unknown' && (
                             <li>
                                 <div className="navbar-pill" title={`Comparing: ${currentBranch} ↔ ${incomingBranch}`} style={{ borderColor: 'var(--brand, #2563eb)' }}>
                                     <span>vs {incomingBranch}</span>

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -44,14 +43,6 @@ func applyComparisonToRun(run *runstate.Run, repo string, oursRef, theirsRef str
 
 func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 	mux.HandleFunc("/api/compare", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-
 		var opts compare.Options
 		defaultRepo := "."
 		activate := false
@@ -91,8 +82,7 @@ func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 
 		case http.MethodPost:
 			var req compareRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "malformed JSON request body")
+			if !decodeJSONBody(w, r, &req) {
 				return
 			}
 			repo := req.RepositoryRoot
@@ -114,6 +104,9 @@ func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 
 		if opts.OursRef == "" || opts.TheirsRef == "" {
 			writeError(w, http.StatusBadRequest, "MISSING_REF", "both ours and theirs refs are required")
+			return
+		}
+		if !ensureRepoAllowed(w, run, opts.Repo1) {
 			return
 		}
 

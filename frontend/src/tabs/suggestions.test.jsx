@@ -161,5 +161,184 @@ describe('Suggestions Tab', () => {
     expect(screen.getByText(/proposed content still contains conflict markers/i)).toBeInTheDocument()
     expect(screen.getByText(/lost essential imports/i)).toBeInTheDocument()
   })
+
+  it('updates resolution and sibling appliedResolutionIds on Apply Patch', async () => {
+    const twoSuggestions = [
+      { ...mockSuggestions[0], id: 'sug-1', resolutionId: 'res-1' },
+      {
+        ...mockSuggestions[0],
+        id: 'sug-2',
+        collisionKey: 'helper-Function',
+        collision: { name: 'helper', kind: 'Function', line: 50 },
+        resolutionId: 'res-2',
+      },
+    ]
+    const approvedOne = { id: 'res-1', status: 'approved', approvalStatus: 'approved', validationStatus: 'not_run' }
+    const approvedTwo = { id: 'res-2', status: 'approved', approvalStatus: 'approved', validationStatus: 'not_run' }
+    const appliedOne = { id: 'res-1', status: 'applied', approvalStatus: 'approved', validationStatus: 'passed' }
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: twoSuggestions, meta: { total: 2, failed: 0 } }),
+        })
+      }
+      if (urlStr.endsWith('/api/resolutions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: [approvedOne, approvedTwo] }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions/res-1/apply')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: appliedOne,
+            postApplyHash: 'abc123',
+            appliedResolutionIds: ['res-1', 'res-2'],
+          }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+    })
+
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    const applyButtons = await screen.findAllByRole('button', { name: /Apply Patch/i })
+    fireEvent.click(applyButtons[0])
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: /Revert Applied Patch/i })).toHaveLength(2)
+    })
+  })
+
+  it('disables Preview Diff button when resolution is reverted', async () => {
+    const revertedRes = { id: 'res-1', status: 'reverted', approvalStatus: 'approved', validationStatus: 'passed' }
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: mockSuggestions, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.endsWith('/api/resolutions')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [revertedRes] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+    })
+
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    const previewBtn = await screen.findByRole('button', { name: /Preview Diff/i })
+    expect(previewBtn).toBeDisabled()
+  })
+
+  it('keeps edited replacement code visible after Preview Edited Patch', async () => {
+    const sugWithCode = [
+      {
+        ...mockSuggestions[0],
+        resolution: {
+          ...mockSuggestions[0].resolution,
+          suggested_code: 'function calculate(x) { return x; }',
+        },
+      },
+    ]
+    const baseRes = { id: 'res-1', status: 'proposed', approvalStatus: 'none', replacement: 'function calculate(x) { return x; }' }
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: sugWithCode, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.endsWith('/api/resolutions')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [baseRes] }) })
+      }
+      if (urlStr.includes('/api/resolutions/res-1/preview')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: {
+              ...baseRes,
+              status: 'previewed',
+              replacement: 'customMerged()',
+              previewDiff: '@@ -1 +1 @@\n-old\n+customMerged()',
+            },
+            proposedContent: 'customMerged()',
+          }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+    })
+
+    const { container } = render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    const editBtn = await screen.findByRole('button', { name: /Edit Before Approving/i })
+    fireEvent.click(editBtn)
+    const textarea = container.querySelector('textarea.resolution-edit-area')
+    fireEvent.change(textarea, { target: { value: 'customMerged()' } })
+    fireEvent.click(screen.getByRole('button', { name: /Preview Edited Patch/i }))
+
+    await waitFor(() => {
+      expect(container.querySelector('.ai-suggestion-block pre')?.textContent).toContain('customMerged()')
+    })
+  })
+
+  it('renders friendly empty state instead of error panel for ANALYSIS_NOT_FOUND', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({
+        success: false,
+        error: { code: 'ANALYSIS_NOT_FOUND', message: 'No analysis found' },
+      }),
+    })
+
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText(/No conflict suggestions available/i)).toBeInTheDocument()
+    })
+    expect(screen.queryByText(/Error Loading Suggestions/i)).not.toBeInTheDocument()
+  })
+
+  it('does not trigger Apply on Enter when an interactive button has focus', async () => {
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    const approveBtn = await screen.findByRole('button', { name: /Approve/i })
+    approveBtn.focus()
+    fireEvent.keyDown(approveBtn, { key: 'Enter', code: 'Enter' })
+
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/apply'),
+      expect.anything()
+    )
+  })
 })
 

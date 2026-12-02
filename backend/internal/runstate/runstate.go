@@ -155,6 +155,8 @@ type Run struct {
 	// cacheStats holds the AST cache statistics captured after processing so
 	// the API can surface them. Nil until SetCacheStats is called.
 	cacheStats *cache.Stats
+	repoGraphs   map[string]semantic.RepoGraph
+	symbolTables map[string]*semantic.RepoSymbolTable
 }
 
 // NewRun creates a run with a unique identifier.
@@ -181,6 +183,8 @@ func NewRunWithID(id string) *Run {
 		resolutionEvents:   make([]resolutions.ResolutionEvent, 0),
 		resolutionInFlight: make(map[string]struct{}),
 		readmes:            make(map[string]string),
+		repoGraphs:         make(map[string]semantic.RepoGraph),
+		symbolTables:       make(map[string]*semantic.RepoSymbolTable),
 	}
 
 }
@@ -313,6 +317,21 @@ func (r *Run) AllAnalyses() []promptcontext.FileAnalysis {
 	out := make([]promptcontext.FileAnalysis, 0, len(keys))
 	for _, key := range keys {
 		out = append(out, r.analyses[key])
+	}
+	return out
+}
+
+// AnalysesFor returns all analyses for a specific repository root.
+func (r *Run) AnalysesFor(repoRoot string) []promptcontext.FileAnalysis {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	keys := sortedKeys(r.analyses)
+	var out []promptcontext.FileAnalysis
+	for _, key := range keys {
+		a := r.analyses[key]
+		if a.Repository == repoRoot || (repoRoot == "" && !strings.Contains(key, "|")) {
+			out = append(out, a)
+		}
 	}
 	return out
 }
@@ -474,6 +493,24 @@ func (r *Run) GetSuggestions(repoRoot, fileName string) ([]Suggestion, bool) {
 	return append([]Suggestion(nil), items...), true
 }
 
+// AllSuggestions returns all suggestions stored in the run across all files,
+// deterministically ordered by file and collision key.
+func (r *Run) AllSuggestions() []Suggestion {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var all []Suggestion
+	for _, items := range r.suggestions {
+		all = append(all, items...)
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].File != all[j].File {
+			return all[i].File < all[j].File
+		}
+		return all[i].CollisionKey < all[j].CollisionKey
+	})
+	return all
+}
+
 // FindSuggestion locates one stored suggestion by repository + file +
 // collision identity. It is the dedupe lookup for the suggestion service.
 func (r *Run) FindSuggestion(repoRoot, fileName, collisionKey string) (Suggestion, bool) {
@@ -510,4 +547,34 @@ func (r *Run) EndSuggestion(key string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.inFlight, key)
+}
+
+// RegisterRepoGraph stores the multi-file dependency graph for a repository.
+func (r *Run) RegisterRepoGraph(repoRoot string, g semantic.RepoGraph) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.repoGraphs[repoRoot] = g
+}
+
+// GetRepoGraph retrieves the multi-file dependency graph for a repository.
+func (r *Run) GetRepoGraph(repoRoot string) (semantic.RepoGraph, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	g, ok := r.repoGraphs[repoRoot]
+	return g, ok
+}
+
+// RegisterSymbolTable stores the repository-wide symbol table.
+func (r *Run) RegisterSymbolTable(repoRoot string, table *semantic.RepoSymbolTable) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.symbolTables[repoRoot] = table
+}
+
+// GetSymbolTable retrieves the repository-wide symbol table.
+func (r *Run) GetSymbolTable(repoRoot string) (*semantic.RepoSymbolTable, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	table, ok := r.symbolTables[repoRoot]
+	return table, ok
 }

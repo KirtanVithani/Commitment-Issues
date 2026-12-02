@@ -3,8 +3,9 @@ package promptcontext
 import (
 	"bytes"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"CommitIssues/internal/fileutil"
 )
 
 // readmeCandidates is the deterministic discovery order for repository READMEs.
@@ -29,7 +30,10 @@ func LoadReadmeContext(repoRoot string, maxBytes int) (excerpt, source string, e
 	}
 
 	for _, candidate := range readmeCandidates {
-		path := filepath.Join(repoRoot, candidate)
+		path, pathErr := fileutil.AbsFilePath(repoRoot, candidate)
+		if pathErr != nil {
+			return "", "", pathErr
+		}
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			if os.IsNotExist(readErr) {

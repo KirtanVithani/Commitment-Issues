@@ -20,11 +20,11 @@
 package apply
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
-
-	"context"
 
 	promptcontext "CommitIssues/internal/context"
 	"CommitIssues/internal/fileutil"
@@ -62,6 +62,11 @@ type ApplyResult struct {
 	ValidationResult *validation.Result
 	// PostApplyHash is the SHA-256 hash of the file after the patch was written.
 	PostApplyHash string
+	// AppliedResolutionIDs lists every resolution that was written by this
+	// apply. A single conflict region can contain several structural
+	// collisions; applying one resolution writes the combined replacement for
+	// the whole region and marks all contributing resolutions as applied.
+	AppliedResolutionIDs []string
 }
 
 // Apply executes the full apply workflow for the resolution identified by
@@ -119,6 +124,12 @@ func Apply(
 	if err := safeguard.VerifyRepositoryIdentity(res.Repository, absRepo); err != nil {
 		return ApplyResult{}, err
 	}
+	if filepath.ToSlash(req.File) != filepath.ToSlash(res.File) {
+		return ApplyResult{}, &safeguard.SafeError{
+			Code:    resolutions.CodePathEscape,
+			Message: fmt.Sprintf("request file %q does not match resolution file %q", req.File, res.File),
+		}
+	}
 	absPath, err := safeguard.VerifyFilePath(absRepo, req.File)
 	if err != nil {
 		return ApplyResult{}, err
@@ -151,7 +162,37 @@ func Apply(
 	})
 
 	// ── Step 6: build patch in memory ────────────────────────────────────
-	previewResult, err := patch.Build(analysis, res, wtCheck.CurrentData)
+	// A conflict region may contain several structural collisions. Build the
+	// full-region replacement from every sibling resolution so applying this
+	// one can never delete another collision's resolved code.
+	combined, participants, combineErr := CombineRegionReplacement(run, analysis, res)
+	if combineErr != nil {
+		return ApplyResult{}, &safeguard.SafeError{
+			Code:    resolutions.CodeInvalidPatch,
+			Message: combineErr.Error(),
+		}
+	}
+	// Applying a combined region writes every collision in it. Every
+	// contributing sibling must therefore carry an explicit, current
+	// approval; otherwise the user would be applying code they never
+	// approved.
+	for _, sibling := range participants {
+		if sibling.ID == res.ID {
+			continue
+		}
+		if approvalErr := safeguard.VerifyApproval(sibling); approvalErr != nil {
+			return ApplyResult{}, &safeguard.SafeError{
+				Code: resolutions.CodeNotApproved,
+				Message: fmt.Sprintf(
+					"resolution %s targets the same conflict region and is not approved; approve every resolution in region %s before applying",
+					sibling.ID, res.RegionID),
+			}
+		}
+	}
+
+	buildRes := res
+	buildRes.Replacement = combined
+	previewResult, err := patch.Build(analysis, buildRes, wtCheck.CurrentData)
 	if err != nil {
 		res.Status = resolutions.StatusFailed
 		res.ErrorCode = string(resolutions.CodeInvalidPatch)
@@ -230,6 +271,43 @@ func Apply(
 	res.PostApplyHash = expectedPostHash
 	res.PostApplyContentHash = expectedPostHash
 	res = run.SaveResolution(res)
+
+	// Mark every sibling resolution whose replacement was written as part of
+	// this combined region apply. Without this the UI/CLI would later try to
+	// apply the same region again and receive a stale-file or already-applied
+	// error even though its code is already on disk.
+	appliedIDs := []string{res.ID}
+	for _, participant := range participants {
+		if participant.ID == res.ID {
+			continue
+		}
+		sibling, ok := run.GetResolution(participant.ID)
+		if !ok {
+			continue
+		}
+		siblingPrev := sibling.Status
+		sibling.Status = resolutions.StatusApplied
+		sibling.AppliedAt = now
+		sibling.PreApplyContent = previewResult.OriginalContent
+		sibling.OriginalContentHash = wtCheck.CurrentHash
+		if sibling.ContentHash == "" {
+			sibling.ContentHash = wtCheck.CurrentHash
+		}
+		sibling.PostApplyHash = expectedPostHash
+		sibling.PostApplyContentHash = expectedPostHash
+		sibling = run.SaveResolution(sibling)
+		run.RecordResolutionEvent(resolutions.ResolutionEvent{
+			ResolutionID:   sibling.ID,
+			RunID:          sibling.RunID,
+			Repository:     sibling.Repository,
+			File:           sibling.File,
+			Actor:          resolutions.ActorUser,
+			Type:           resolutions.EventApplied,
+			PreviousStatus: siblingPrev,
+			NewStatus:      resolutions.StatusApplied,
+		})
+		appliedIDs = append(appliedIDs, sibling.ID)
+	}
 
 	// ── Step 9b: re-anchor the stored analysis ────────────────────────────
 	// Applying one region shifts the line numbers of every later region and
@@ -326,10 +404,33 @@ func Apply(
 		res = run.SaveResolution(res)
 	}
 
+	// Keep the sibling records consistent with the one that carried the
+	// combined write: they share the same file contents and validation run.
+	// Reload each sibling fresh so we never overwrite a status (e.g. Applied)
+	// that the participants loop already persisted.
+	for _, participant := range participants {
+		if participant.ID == res.ID {
+			continue
+		}
+		sibling, ok := run.GetResolution(participant.ID)
+		if !ok {
+			continue
+		}
+		if res.Status == resolutions.StatusValidationFailed {
+			sibling.Status = resolutions.StatusValidationFailed
+		}
+		sibling.ValidationStatus = res.ValidationStatus
+		sibling.ValidationOutput = res.ValidationOutput
+		sibling.ValidationExitCode = res.ValidationExitCode
+		sibling.ValidationDuration = res.ValidationDuration
+		run.SaveResolution(sibling)
+	}
+
 	return ApplyResult{
-		Resolution:       res,
-		ValidationResult: valResult,
-		PostApplyHash:    postHash,
+		Resolution:           res,
+		ValidationResult:     valResult,
+		PostApplyHash:        postHash,
+		AppliedResolutionIDs: appliedIDs,
 	}, nil
 }
 
@@ -369,9 +470,6 @@ func reanchorAnalysis(
 		case resolutions.StatusProposed, resolutions.StatusPreviewed, resolutions.StatusApproved:
 			newID, ok := result.MappedRegionIDs[other.RegionID]
 			if !ok {
-				continue
-			}
-			if newID == other.RegionID {
 				continue
 			}
 			other.RegionID = newID
@@ -449,6 +547,15 @@ func Rollback(
 	if err != nil {
 		return resolutions.Resolution{}, err
 	}
+	if err := safeguard.VerifyRepositoryIdentity(res.Repository, absRepo); err != nil {
+		return resolutions.Resolution{}, err
+	}
+	if filepath.ToSlash(req.File) != filepath.ToSlash(res.File) {
+		return resolutions.Resolution{}, &safeguard.SafeError{
+			Code:    resolutions.CodePathEscape,
+			Message: fmt.Sprintf("request file %q does not match resolution file %q", req.File, res.File),
+		}
+	}
 	absPath, err := safeguard.VerifyFilePath(absRepo, req.File)
 	if err != nil {
 		return resolutions.Resolution{}, err
@@ -484,7 +591,7 @@ func Rollback(
 		}
 		if currentHash != postApplyHash {
 			return resolutions.Resolution{}, &safeguard.SafeError{
-				Code:    resolutions.CodeRollbackFailure,
+				Code: resolutions.CodeRollbackFailure,
 				Message: fmt.Sprintf("file %s was modified after apply (expected post-apply hash %s, got %s); rollback refused to avoid overwriting unrelated changes",
 					req.File, postApplyHash, currentHash),
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -124,24 +125,32 @@ func asErrorWithSecret(err error, secret string) *Error {
 	return typed
 }
 
+var urlUserInfoRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+@)`)
+
 // redact removes API keys and credentials from an error string so that no
 // secret can ever reach logs, CLI output or API responses.
 func redact(s string) string {
 	out := s
-	// Gemini-style key query parameters: ?key=SECRET / &key=SECRET
+	// Strip URL userinfo credentials such as https://user:secret@host/path.
+	out = urlUserInfoRe.ReplaceAllString(out, `${1}[REDACTED]@`)
+	// Gemini-style key query parameters (case-insensitive): ?key=SECRET / &API_KEY=SECRET
 	out = redactQueryParam(out, "key")
 	out = redactQueryParam(out, "api_key")
 	out = redactQueryParam(out, "apikey")
 	out = redactQueryParam(out, "access_token")
+	out = redactQueryParam(out, "token")
+	out = redactQueryParam(out, "secret")
 	// Authorization headers: "Authorization: Bearer SECRET" / "Bearer SECRET"
 	out = redactBearer(out)
 	return out
 }
 
-// redactQueryParam replaces the value of a query-style parameter in a single
-// forward pass (no re-scanning of the replacement, so it always terminates).
+// redactQueryParam replaces the value of a query-style parameter (case-insensitive)
+// in a single forward pass without re-scanning replacements.
 func redactQueryParam(s, param string) string {
-	separators := []string{"?" + param + "=", "&" + param + "=", " " + param + "="}
+	lowerParam := strings.ToLower(param)
+	separators := []string{"?" + lowerParam + "=", "&" + lowerParam + "=", " " + lowerParam + "="}
+	lowerS := strings.ToLower(s)
 
 	var b strings.Builder
 	i := 0
@@ -149,7 +158,7 @@ func redactQueryParam(s, param string) string {
 		best := -1
 		bestLen := 0
 		for _, sep := range separators {
-			if idx := strings.Index(s[i:], sep); idx >= 0 {
+			if idx := strings.Index(lowerS[i:], sep); idx >= 0 {
 				abs := i + idx
 				if best == -1 || abs < best {
 					best = abs
@@ -166,7 +175,7 @@ func redactQueryParam(s, param string) string {
 		valueEnd := valueStart
 		for valueEnd < len(s) {
 			c := s[valueEnd]
-			if c == '&' || c == '"' || c == '\'' || c == ' ' || c == ')' {
+			if c == '&' || c == '"' || c == '\'' || c == ' ' || c == ')' || c == '\n' || c == '\r' {
 				break
 			}
 			valueEnd++
@@ -180,18 +189,16 @@ func redactQueryParam(s, param string) string {
 }
 
 func redactBearer(s string) string {
-	var b strings.Builder
-	for _, line := range strings.Split(s, "\n") {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
 		lower := strings.ToLower(line)
 		if idx := strings.Index(lower, "bearer "); idx >= 0 {
 			rest := line[idx+len("bearer "):]
 			trimmed := strings.TrimLeft(rest, " ")
 			if trimmed != "" {
-				b.WriteString(line[:idx+len("bearer ")] + " [REDACTED]")
-				continue
+				lines[i] = line[:idx+len("bearer ")] + " [REDACTED]"
 			}
 		}
-		b.WriteString(line)
 	}
-	return b.String()
+	return strings.Join(lines, "\n")
 }

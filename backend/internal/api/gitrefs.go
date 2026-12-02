@@ -33,6 +33,9 @@ func registerGitRefHandlers(mux *http.ServeMux, run *runstate.Run) {
 		if repo == "" {
 			repo = "."
 		}
+		if !ensureRepoAllowed(w, run, repo) {
+			return
+		}
 
 		refs, err := git.ListRefs(r.Context(), repo)
 		if err != nil {

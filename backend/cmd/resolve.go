@@ -26,20 +26,23 @@ func formatDuration(d time.Duration) string {
 }
 
 var (
-	apiKey         string
-	provider       string
-	modelName      string
-	baseURL        string
-	threshold      int
-	concurrency    int
-	debug          bool
-	timeout        time.Duration
-	retries        int
-	aiRetryBackoff time.Duration
-	aiTimeout      time.Duration
-	payloadFormat  string
-	readmeContext  bool
-	readmeMaxBytes int
+	apiKey               string
+	provider             string
+	modelName            string
+	baseURL              string
+	threshold            int
+	concurrency          int
+	debug                bool
+	timeout              time.Duration
+	retries              int
+	aiRetryBackoff       time.Duration
+	aiTimeout            time.Duration
+	payloadFormat        string
+	readmeContext        bool
+	readmeMaxBytes       int
+	autoApply            bool
+	minVerificationScore int
+	exitOnFailure        bool
 )
 
 var resolveCmd = &cobra.Command{
@@ -79,7 +82,6 @@ var resolveCmd = &cobra.Command{
 		// and validation; it also drives suggestion statuses.
 		cfg.ConfidenceThreshold = cfg.AI.ConfidenceThreshold
 		cfg.Timeout = timeout
-
 
 		// Configuration is validated before any scanning begins so invalid
 		// settings can never start analysis or deadlock the semaphore.
@@ -131,9 +133,49 @@ var resolveCmd = &cobra.Command{
 		if debug {
 			fmt.Printf("[resolve] resolve command finished in %s\n", formatDuration(time.Since(start)))
 		}
+		failedSuggestions := countFailedSuggestions(run)
 		if failures > 0 {
 			return fmt.Errorf("resolve completed with %d file(s) failing; see summary above", failures)
 		}
+		if !autoApply && failedSuggestions > 0 {
+			return fmt.Errorf("resolve completed with %d AI suggestion failure(s); see summary above", failedSuggestions)
+		}
+
+		if autoApply {
+			appliedCount := 0
+			unresolvedCount := countUngroupedUnresolved(run)
+			for _, group := range autoApplyGroups(run) {
+				applied, unresolved, applyErr := applyRegionGroup(ctx, run, group, minVerificationScore)
+				if applyErr != nil {
+					unresolvedCount += unresolved
+					fmt.Printf("❌ Failed to auto-apply region %s of %s: %v\n",
+						group.regionID, group.file, applyErr)
+					if exitOnFailure {
+						return fmt.Errorf("auto-apply failed for %s: %w", group.file, applyErr)
+					}
+					continue
+				}
+				if applied {
+					appliedCount++
+					fmt.Printf("✓ Auto-applied region %s of %s (%d collision(s))\n",
+						group.regionID, group.file, len(group.suggestions))
+				} else {
+					unresolvedCount += unresolved
+					for _, sugg := range group.suggestions {
+						fmt.Printf("⚠️  Skipping auto-apply for %s region %s (score below %d)\n",
+							sugg.File, group.regionID, minVerificationScore)
+					}
+				}
+			}
+			fmt.Printf("\nAuto-apply summary: %d region(s) applied, %d unresolved\n", appliedCount, unresolvedCount)
+			if exitOnFailure && unresolvedCount > 0 {
+				return fmt.Errorf("auto-apply completed with %d unresolved conflict(s)", unresolvedCount)
+			}
+		}
+		if failedSuggestions > 0 {
+			return fmt.Errorf("resolve completed with %d AI suggestion failure(s); see summary above", failedSuggestions)
+		}
+
 		return nil
 	},
 }
@@ -198,6 +240,8 @@ func init() {
 	resolveCmd.Flags().BoolVar(&debug, "debug", false, "Enable verbose resolve pipeline logging")
 	resolveCmd.Flags().BoolVar(&readmeContext, "readme-context", true, "Include repo README excerpt in AI prompt context (env: AI_README_CONTEXT)")
 	resolveCmd.Flags().IntVar(&readmeMaxBytes, "readme-max-bytes", engine.DefaultReadmeMaxBytes, "Maximum bytes of README to include (env: AI_README_MAX_BYTES)")
+	resolveCmd.Flags().BoolVar(&autoApply, "auto-apply", false, "Automatically apply resolutions that meet the minimum verification score")
+	resolveCmd.Flags().IntVar(&minVerificationScore, "min-verification-score", 85, "Minimum verification score (0-100) required to auto-apply")
+	resolveCmd.Flags().BoolVar(&exitOnFailure, "exit-on-failure", false, "Exit with error code 1 if any conflict could not be auto-resolved")
 	rootCmd.AddCommand(resolveCmd)
 }
-

@@ -1,0 +1,124 @@
+{
+  "name": "commitment-issues",
+  "displayName": "Commitment Issues",
+  "description": "AI-powered Git merge conflict resolution using AST-aware semantic analysis. Local-first, works with Ollama, Gemini, or Groq.",
+  "version": "0.1.0",
+  "publisher": "devlup-labs",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": ["SCM Providers", "Other"],
+  "keywords": ["git", "merge", "conflict", "AI", "AST", "semantic"],
+  "icon": "resources/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/devlup-labs/Commitment-Issues"
+  },
+  "activationEvents": [
+    "workspaceContains:**/.git",
+    "onLanguage:go",
+    "onLanguage:typescript",
+    "onLanguage:javascript",
+    "onLanguage:python",
+    "onLanguage:java",
+    "onLanguage:rust",
+    "onLanguage:csharp",
+    "onLanguage:cpp",
+    "onLanguage:c",
+    "onLanguage:ruby",
+    "onLanguage:kotlin",
+    "onLanguage:swift",
+    "onLanguage:php"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "commitmentIssues.resolveConflict",
+        "title": "CI: Resolve Conflict in Current File",
+        "icon": "$(git-merge)"
+      },
+      {
+        "command": "commitmentIssues.previewMergeRisk",
+        "title": "CI: Preview Merge Risk for Branch"
+      },
+      {
+        "command": "commitmentIssues.restartServer",
+        "title": "CI: Restart Analysis Server"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "commitmentIssues.resolveConflict",
+          "when": "resourceScheme == file",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "commitmentIssues.resolveConflict",
+          "when": "editorIsOpen"
+        },
+        {
+          "command": "commitmentIssues.previewMergeRisk"
+        },
+        {
+          "command": "commitmentIssues.restartServer"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Commitment Issues",
+      "properties": {
+        "commitmentIssues.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the commitment-issues binary. Leave empty to auto-detect from PATH."
+        },
+        "commitmentIssues.provider": {
+          "type": "string",
+          "enum": ["ollama", "gemini", "groq"],
+          "default": "ollama",
+          "description": "AI provider for conflict resolution."
+        },
+        "commitmentIssues.model": {
+          "type": "string",
+          "default": "",
+          "description": "AI model name. Leave empty to use provider default (qwen2.5-coder:7b for Ollama)."
+        },
+        "commitmentIssues.minVerificationScore": {
+          "type": "number",
+          "default": 80,
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Minimum verification score (0-100) to auto-apply a resolution. Below this, shows a diff for manual review."
+        },
+        "commitmentIssues.serverPort": {
+          "type": "number",
+          "default": 8081,
+          "description": "Port for the CI analysis server (default: 8081, avoids conflict with the standalone server on 8080)."
+        },
+        "commitmentIssues.autoDetectConflicts": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically show a notification when a conflict file is opened."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint src --ext ts"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.80.0",
+    "@types/node": "^18.0.0",
+    "typescript": "^5.0.0",
+    "@typescript-eslint/eslint-plugin": "^6.0.0",
+    "@typescript-eslint/parser": "^6.0.0",
+    "eslint": "^8.0.0"
+  }
+}

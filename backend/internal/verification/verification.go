@@ -58,33 +58,46 @@ type Finding struct {
 //     region to the replacement (may be empty when the caller cannot build it;
 //     the region-level checks below still run).
 //   - region: the conflict region being replaced.
-func Evaluate(file, fullFileAfter string, region git.ConflictRegion) Result {
+// Evaluate is retained for callers where the proposed replacement and the
+// syntax-checked text are identical (such as whole-file triplet merges or
+// isolated snippets without an enclosing file).
+func Evaluate(file, proposed string, region git.ConflictRegion) Result {
+	return EvaluateReplacement(file, proposed, proposed, region)
+}
+
+// EvaluateReplacement computes deterministic verification metrics separating:
+//   - replacement: the proposed conflict-region replacement (evaluated for
+//     markers, bounded size sanity, and preservation loss)
+//   - fullFileAfter: the full file after splicing replacement into region
+//     (evaluated for language syntax via Tree-sitter when supported)
+func EvaluateReplacement(file, replacement, fullFileAfter string, region git.ConflictRegion) Result {
 	findings := make([]Finding, 0, 4)
 	score := 100
 
-	// 1. Marker cleanliness (15): no conflict markers may survive.
-	if hasConflictMarkers(strings.TrimSpace(fullFileAfter)) {
+	// 1. Marker cleanliness (15): no conflict markers may survive in replacement.
+	if hasConflictMarkers(strings.TrimSpace(replacement)) {
 		score -= 15
 		findings = append(findings, Finding{Check: "markers", Weight: 15, Details: "proposed content still contains conflict markers"})
 	}
 
 	// 2. Syntax validity (35): only when the file language is supported.
 	if parser.IsSupportedLanguage(file) {
-		if err := parser.ParseAndCheckSyntax(file, []byte(fullFileAfter)); err != nil {
+		syntaxInput := syntaxCheckInput(replacement, fullFileAfter)
+		if err := parser.ParseAndCheckSyntax(file, []byte(syntaxInput)); err != nil {
 			score -= 35
 			findings = append(findings, Finding{Check: "syntax", Weight: 35, Details: err.Error()})
 		}
 	}
 
 	// 3. Content sanity (20): replacement bounded relative to ours/theirs.
-	if w, details := sanityExcess(region, fullFileAfter); w > 0 {
+	if w, details := sanityExcess(region, replacement); w > 0 {
 		score -= w
 		findings = append(findings, Finding{Check: "sanity", Weight: w, Details: details})
 	}
 
 	// 4. Content preservation (30): non-conflicted lines known to both sides
 	//    should survive — measured by diff-sized replacement vs region.
-	if w, details := preservationLoss(region, fullFileAfter); w > 0 {
+	if w, details := preservationLoss(region, replacement); w > 0 {
 		score -= w
 		findings = append(findings, Finding{Check: "preservation", Weight: w, Details: details})
 	}
@@ -97,6 +110,41 @@ func Evaluate(file, fullFileAfter string, region git.ConflictRegion) Result {
 		status = StatusNeedsReview
 	}
 	return Result{Score: score, Status: status, Findings: findings}
+}
+
+// syntaxCheckInput strips conflict markers from unrelated regions in
+// fullFileAfter (keeping their Ours block) so a multi-region file does not fail
+// Tree-sitter syntax checking on region 0 merely because region 1 is still
+// unresolved. Markers introduced inside replacement itself are preserved.
+func syntaxCheckInput(replacement, fullFileAfter string) string {
+	if !hasConflictMarkers(fullFileAfter) || hasConflictMarkers(replacement) || fullFileAfter == replacement {
+		return fullFileAfter
+	}
+	parsed := git.ParseConflictRegions(fullFileAfter)
+	if len(parsed.Regions) == 0 {
+		return fullFileAfter
+	}
+	lines := strings.Split(fullFileAfter, "\n")
+	out := make([]string, 0, len(lines))
+	idx := 0
+	for _, r := range parsed.Regions {
+		for idx < r.StartLine-1 && idx < len(lines) {
+			out = append(out, lines[idx])
+			idx++
+		}
+		oursTrimmed := strings.TrimSuffix(r.Ours, "\n")
+		if oursTrimmed != "" {
+			out = append(out, strings.Split(oursTrimmed, "\n")...)
+		}
+		if r.EndLine > idx {
+			idx = r.EndLine
+		}
+	}
+	for idx < len(lines) {
+		out = append(out, lines[idx])
+		idx++
+	}
+	return strings.Join(out, "\n")
 }
 
 func hasConflictMarkers(content string) bool {

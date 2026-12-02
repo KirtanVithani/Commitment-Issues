@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"CommitIssues/internal/fileutil"
 	"CommitIssues/internal/resolutions"
 )
 
@@ -129,8 +130,23 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if cfg.RepoRoot == "" {
 		return nil, fmt.Errorf("validation: RepoRoot must not be empty")
 	}
+	canonRepo, err := fileutil.ResolveCanonicalPath(cfg.RepoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("validation: invalid RepoRoot %q: %w", cfg.RepoRoot, err)
+	}
+	cfg.RepoRoot = canonRepo
+
 	if cfg.WorkDir == "" {
-		cfg.WorkDir = cfg.RepoRoot
+		cfg.WorkDir = canonRepo
+	} else {
+		canonWork, wErr := fileutil.ResolveCanonicalPath(cfg.WorkDir)
+		if wErr != nil {
+			return nil, fmt.Errorf("validation: invalid WorkDir %q: %w", cfg.WorkDir, wErr)
+		}
+		if !fileutil.IsWithinRoot(canonRepo, canonWork) {
+			return nil, fmt.Errorf("validation: WorkDir %q escapes RepoRoot %q", cfg.WorkDir, cfg.RepoRoot)
+		}
+		cfg.WorkDir = canonWork
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout

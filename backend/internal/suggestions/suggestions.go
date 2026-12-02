@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -29,6 +31,7 @@ import (
 	promptcontext "CommitIssues/internal/context"
 	git "CommitIssues/internal/git"
 	parser "CommitIssues/internal/parser"
+	"CommitIssues/internal/patch"
 	resolutions "CommitIssues/internal/resolutions"
 	"CommitIssues/internal/runstate"
 	semantic "CommitIssues/internal/semantic"
@@ -160,18 +163,10 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 	for _, analysis := range analyses {
 		for _, collision := range analysis.SmartDiff.Collisions {
 			key := collisionKey(collision)
-			if stored, ok := run.FindSuggestion(analysis.Repository, analysis.File, key); ok {
-				switch stored.Status {
-				case runstate.StatusComplete, runstate.StatusManualReview:
-					if stored.ResolutionID == "" && run != nil {
-						if res, found := run.FindResolutionBySuggestion(stored.ID); found {
-							stored.ResolutionID = res.ID
-						}
-					}
-					reusable = append(reusable, stored)
-					meta.Reused++
-					continue
-				}
+			if stored, ok := reusableSuggestion(run, analysis, key); ok {
+				reusable = append(reusable, stored)
+				meta.Reused++
+				continue
 			}
 			tasks = append(tasks, task{analysis: analysis, collision: collision, key: key})
 		}
@@ -208,20 +203,12 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 			defer run.EndSuggestion(sugKey)
 
 			// Another request may have completed this collision meanwhile.
-			if stored, ok := run.FindSuggestion(t.analysis.Repository, t.analysis.File, t.key); ok {
-				switch stored.Status {
-				case runstate.StatusComplete, runstate.StatusManualReview:
-					if stored.ResolutionID == "" && run != nil {
-						if res, found := run.FindResolutionBySuggestion(stored.ID); found {
-							stored.ResolutionID = res.ID
-						}
-					}
-					results[idx] = stored
-					mu.Lock()
-					meta.Reused++
-					mu.Unlock()
-					return
-				}
+			if stored, ok := reusableSuggestion(run, t.analysis, t.key); ok {
+				results[idx] = stored
+				mu.Lock()
+				meta.Reused++
+				mu.Unlock()
+				return
 			}
 
 			item := g.resolveOne(ctx, run, resolver, t.analysis, t.collision, t.key)
@@ -362,7 +349,18 @@ func (g *Generator) resolveOne(ctx context.Context, run *runstate.Run, resolver 
 
 	// Local deterministic verification replaces the (deprecated) AI
 	// self-reported confidence gating per docs/design_decisions.md.
-	verificationRes := verification.Evaluate(analysis.File, res.SuggestedCode, region)
+	// Splice the replacement into the working-tree file when available so
+	// Tree-sitter parses complete code rather than an isolated fragment.
+	fullProposed := res.SuggestedCode
+	if hasRegion && analysis.Repository != "" && analysis.File != "" {
+		absPath := filepath.Join(analysis.Repository, filepath.FromSlash(analysis.File))
+		if raw, readErr := os.ReadFile(absPath); readErr == nil {
+			if built, buildErr := patch.BuildProposedContent(string(raw), region, res.SuggestedCode); buildErr == nil {
+				fullProposed = built
+			}
+		}
+	}
+	verificationRes := verification.EvaluateReplacement(analysis.File, res.SuggestedCode, fullProposed, region)
 	item.Verification = &verificationRes
 	if verificationRes.Status == verification.StatusNeedsReview {
 		item.Status = runstate.StatusManualReview
@@ -404,6 +402,43 @@ func (g *Generator) resolveOne(ctx context.Context, run *runstate.Run, resolver 
 	}
 
 	return item
+}
+
+// reusableSuggestion returns the stored suggestion for key when it completed
+// previously and its linked resolution has not gone stale or mismatched the
+// current analysis content hash.
+func reusableSuggestion(run *runstate.Run, analysis promptcontext.FileAnalysis, key string) (runstate.Suggestion, bool) {
+	if run == nil {
+		return runstate.Suggestion{}, false
+	}
+	stored, ok := run.FindSuggestion(analysis.Repository, analysis.File, key)
+	if !ok {
+		return runstate.Suggestion{}, false
+	}
+	if stored.Status != runstate.StatusComplete && stored.Status != runstate.StatusManualReview {
+		return runstate.Suggestion{}, false
+	}
+	var (
+		linkedRes    resolutions.Resolution
+		hasLinkedRes bool
+	)
+	if stored.ResolutionID != "" {
+		linkedRes, hasLinkedRes = run.GetResolution(stored.ResolutionID)
+	} else {
+		linkedRes, hasLinkedRes = run.FindResolutionBySuggestion(stored.ID)
+		if hasLinkedRes {
+			stored.ResolutionID = linkedRes.ID
+		}
+	}
+	if hasLinkedRes {
+		if linkedRes.Status == resolutions.StatusStale {
+			return runstate.Suggestion{}, false
+		}
+		if analysis.ContentHash != "" && linkedRes.ContentHash != "" && linkedRes.ContentHash != analysis.ContentHash {
+			return runstate.Suggestion{}, false
+		}
+	}
+	return stored, true
 }
 
 // recordHistory merges suggestion counters into the run history entries of

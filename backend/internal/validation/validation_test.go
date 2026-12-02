@@ -2,6 +2,8 @@ package validation
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -138,5 +140,49 @@ func TestValidation_OutputSizeLimit(t *testing.T) {
 	}
 	if !strings.Contains(result.Output, "truncated") {
 		t.Errorf("expected truncation notice in output: %s", result.Output)
+	}
+}
+
+func TestValidation_WorkDirContainment(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewRunner(Config{
+		RepoRoot:  repo,
+		WorkDir:   outside,
+		AllowList: []string{"go"},
+	}); err == nil {
+		t.Fatal("expected NewRunner to reject WorkDir outside RepoRoot")
+	}
+
+	if _, err := NewRunner(Config{
+		RepoRoot:  repo,
+		WorkDir:   filepath.Join(repo, ".."),
+		AllowList: []string{"go"},
+	}); err == nil {
+		t.Fatal("expected NewRunner to reject .. parent traversal in WorkDir")
+	}
+
+	if _, err := NewRunner(Config{
+		RepoRoot:  repo,
+		WorkDir:   sub,
+		AllowList: []string{"go"},
+	}); err != nil {
+		t.Fatalf("expected subdirectory WorkDir inside RepoRoot to succeed, got: %v", err)
+	}
+
+	linkSub := filepath.Join(repo, "escaped_sub")
+	if err := os.Symlink(outside, linkSub); err == nil {
+		if _, err := NewRunner(Config{
+			RepoRoot:  repo,
+			WorkDir:   linkSub,
+			AllowList: []string{"go"},
+		}); err == nil {
+			t.Fatal("expected NewRunner to reject WorkDir symlink pointing outside RepoRoot")
+		}
 	}
 }

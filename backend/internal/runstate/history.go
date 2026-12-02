@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"CommitIssues/internal/fileutil"
 )
 
 // RunHistory is the read model for one analyzed repository inside one run.
@@ -120,13 +122,9 @@ func (h *History) persistLocked() {
 		return
 	}
 	if dir := filepath.Dir(h.persistPath); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
+		_ = os.MkdirAll(dir, 0o700)
 	}
-	tmp := h.persistPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, h.persistPath)
+	_ = fileutil.AtomicWrite(h.persistPath, data, 0o600)
 }
 
 // evictLocked trims the store down to its bound. Must be called with h.mu held.

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,8 @@ import (
 
 	ai "CommitIssues/internal/ai"
 	promptcontext "CommitIssues/internal/context"
+	"CommitIssues/internal/fileutil"
+	"CommitIssues/internal/git"
 	"CommitIssues/internal/resolutions"
 	"CommitIssues/internal/runstate"
 	semantic "CommitIssues/internal/semantic"
@@ -619,6 +623,137 @@ func TestGenerate_UnsupportedLanguage_SetsManualReview(t *testing.T) {
 	// Unsupported language must be marked manual_review
 	if res.Status != resolutions.StatusManualReview {
 		t.Errorf("expected resolution status %s for unsupported language, got %s", resolutions.StatusManualReview, res.Status)
+	}
+}
+
+func TestGenerate_EvaluatesFullFileWhenRepoOnDisk(t *testing.T) {
+	repoRoot := t.TempDir()
+	absFile := filepath.Join(repoRoot, "wrap.go")
+	lines := []string{"package main", ""}
+	for i := 0; i < 120; i++ {
+		lines = append(lines, fmt.Sprintf("func pad%d() int { return %d }", i, i))
+	}
+	lines = append(lines,
+		"func wrap(x int) int {",
+		"\tswitch x {",
+		"<<<<<<< HEAD",
+		"\tcase 1: return 1",
+		"=======",
+		"\tcase 2: return 2",
+		">>>>>>> feature",
+		"\tdefault: return 0",
+		"\t}",
+		"}",
+		"",
+	)
+	content := strings.Join(lines, "\n")
+	if err := os.WriteFile(absFile, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parsed := git.ParseConflictRegions(content)
+	contentHash, regionHashes, err := fileutil.RegionContextHashesForFile(absFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFakeOllama(t, "qwen2:1.5b")
+	f.respond = func(map[string]any) (int, string) {
+		return http.StatusOK, `{"explanation":"merged case","suggested_code":"\tcase 3: return 3","confidence_score":95}`
+	}
+
+	run := runstate.NewRun()
+	run.RegisterAnalysis(repoRoot, promptcontext.FileAnalysis{
+		Repository:          repoRoot,
+		File:                "wrap.go",
+		ContentHash:         contentHash,
+		ConflictRegions:     parsed.Regions,
+		RegionContextHashes: regionHashes,
+		PromptContext: promptcontext.PromptContextIR{
+			RepositorySummary: "repo",
+			Context:           "context",
+		},
+		SmartDiff: semantic.SmartDiffResult{
+			Collisions: []semantic.DiffItem{
+				{
+					Type:       "COLLISION",
+					Kind:       "Function",
+					Name:       "wrap",
+					Line:       126,
+					File:       "wrap.go",
+					Identity:   "wrap.go||Function|wrap|(int)",
+					OurContent: "\tcase 1: return 1",
+				},
+			},
+		},
+	})
+
+	gen := &Generator{Cfg: f.config("qwen2:1.5b")}
+	result, err := gen.GenerateForFile(context.Background(), run, repoRoot, "wrap.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Suggestions) != 1 {
+		t.Fatalf("expected 1 suggestion, got %d", len(result.Suggestions))
+	}
+	sugg := result.Suggestions[0]
+	if sugg.Verification == nil || sugg.Verification.Score != 100 {
+		t.Fatalf("expected spliced full-file verification score=100, got %+v", sugg.Verification)
+	}
+	if sugg.Status != runstate.StatusComplete {
+		t.Fatalf("expected status=%s, got %s", runstate.StatusComplete, sugg.Status)
+	}
+}
+
+func TestGenerate_DoesNotReuseStaleOrHashMismatchedSuggestion(t *testing.T) {
+	f := newFakeOllama(t, "qwen2:1.5b")
+	run := runstate.NewRun()
+	seedRun(t, run, "/repo", map[string][]string{"a.js": {"one"}})
+
+	analysis, _ := run.GetAnalysis("/repo", "a.js")
+	analysis.ContentHash = "hash-v1"
+	run.RegisterAnalysis("/repo", analysis)
+
+	gen := &Generator{Cfg: f.config("qwen2:1.5b")}
+	firstRes, err := gen.GenerateForFile(context.Background(), run, "/repo", "a.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstRes.Meta.Generated != 1 || f.count() != 1 {
+		t.Fatalf("expected 1 generated, got meta=%+v requests=%d", firstRes.Meta, f.count())
+	}
+
+	// Case 1: Stored resolution transitions to StatusStale -> must regenerate.
+	res, ok := run.GetResolution(firstRes.Suggestions[0].ResolutionID)
+	if !ok {
+		t.Fatal("missing initial resolution")
+	}
+	res.Status = resolutions.StatusStale
+	run.SaveResolution(res)
+
+	secondRes, err := gen.GenerateForFile(context.Background(), run, "/repo", "a.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.count() != 2 || secondRes.Meta.Generated != 1 || secondRes.Meta.Reused != 0 {
+		t.Fatalf("expected regeneration after StatusStale, got count=%d meta=%+v", f.count(), secondRes.Meta)
+	}
+	if secondRes.Suggestions[0].Revision != 2 {
+		t.Fatalf("expected Revision=2 after StatusStale regeneration, got %d", secondRes.Suggestions[0].Revision)
+	}
+
+	// Case 2: Analysis ContentHash changes while previous resolution had old hash -> must regenerate.
+	analysis.ContentHash = "hash-v2"
+	run.RegisterAnalysis("/repo", analysis)
+	thirdRes, err := gen.GenerateForFile(context.Background(), run, "/repo", "a.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.count() != 3 || thirdRes.Meta.Generated != 1 || thirdRes.Meta.Reused != 0 {
+		t.Fatalf("expected regeneration after ContentHash change, got count=%d meta=%+v", f.count(), thirdRes.Meta)
+	}
+	if thirdRes.Suggestions[0].Revision != 3 {
+		t.Fatalf("expected Revision=3 after ContentHash change, got %d", thirdRes.Suggestions[0].Revision)
 	}
 }
 
