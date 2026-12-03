@@ -5,16 +5,19 @@ REPO="https://github.com/devlup-labs/Commitment-Issues"
 BINARY="commitment-issues"
 
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+case "$OS" in
+  mingw*|msys*|cygwin*) OS="windows" ;;
+esac
 ARCH=$(uname -m)
 case "$ARCH" in
-  x86_64)        ARCH="amd64" ;;
+  x86_64|amd64)  ARCH="amd64" ;;
   arm64|aarch64) ARCH="arm64" ;;
   *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
 esac
 
-VERSION=$(curl -fsSL "$REPO/releases/latest" 2>/dev/null | grep '"tag_name"' | sed 's/.*"tag_name": "\(.*\)".*/\1/' || echo "latest")
-URL="$REPO/releases/download/$VERSION/${BINARY}-${OS}-${ARCH}"
-[ "$OS" = "windows" ] && URL="${URL}.exe"
+ASSET="${BINARY}-${OS}-${ARCH}"
+[ "$OS" = "windows" ] && ASSET="${ASSET}.exe"
+URL="$REPO/releases/latest/download/$ASSET"
 
 INSTALL_DIR="/usr/local/bin"
 if [ ! -w "$INSTALL_DIR" ]; then
@@ -27,7 +30,38 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 TMP_BIN="$TMP_DIR/$BINARY"
 
+# Verify the published checksum when the release ships one (make dist writes
+# SHA256SUMS). A mismatch always aborts; a missing manifest only warns.
+verify_checksum() {
+  local file="$1" asset="$2" want got
+  if curl -fsSL "$REPO/releases/download/$VERSION/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" 2>/dev/null && [ -s "$TMP_DIR/SHA256SUMS" ]; then
+    want=$(grep -E "[[:space:]]\*?${asset}$" "$TMP_DIR/SHA256SUMS" | awk '{print $1}' | head -n1)
+    if [ -z "$want" ]; then
+      echo "⚠ $asset is not listed in SHA256SUMS; skipping verification."
+      return 0
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+      got=$(sha256sum "$file" | awk '{print $1}')
+    else
+      got=$(shasum -a 256 "$file" | awk '{print $1}')
+    fi
+    if [ "$got" != "$want" ]; then
+      echo "✗ Checksum mismatch for $asset"
+      echo "  expected: $want"
+      echo "  actual:   $got"
+      exit 1
+    fi
+    echo "✓ Checksum verified"
+  else
+    echo "⚠ No SHA256SUMS published for $VERSION; skipping checksum verification."
+  fi
+}
+
+ASSET="${BINARY}-${OS}-${ARCH}"
+[ "$OS" = "windows" ] && ASSET="${ASSET}.exe"
+
 if curl -fsSL "$URL" -o "$TMP_BIN" 2>/dev/null && [ -s "$TMP_BIN" ]; then
+  verify_checksum "$TMP_BIN" "$ASSET"
   chmod +x "$TMP_BIN"
   mv "$TMP_BIN" "$INSTALL_DIR/ci"
   echo "✓ Installed to $INSTALL_DIR/ci"

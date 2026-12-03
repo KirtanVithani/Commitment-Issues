@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            asset: commitment-issues-linux-amd64
+            cgo_flags: ''
+          - runner: macos-latest
+            goos: darwin
+            goarch: arm64
+            asset: commitment-issues-darwin-arm64
+            cgo_flags: ''
+          - runner: macos-latest
+            goos: darwin
+            goarch: amd64
+            asset: commitment-issues-darwin-amd64
+            cgo_flags: '-arch x86_64'
+          - runner: windows-latest
+            goos: windows
+            goarch: amd64
+            asset: commitment-issues-windows-amd64.exe
+            cgo_flags: ''
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build and embed frontend
+        shell: bash
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+          cd ..
+          node scripts/copy-embed.mjs
+
+      - name: Build binary (${{ matrix.asset }})
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_CFLAGS: ${{ matrix.cgo_flags }}
+          CGO_LDFLAGS: ${{ matrix.cgo_flags }}
+          BUILD_VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          cd backend
+          go build -ldflags "-X main.version=${BUILD_VERSION} -s -w" -tags embedfrontend -o "../dist/${{ matrix.asset }}" ./main.go
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
