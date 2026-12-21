@@ -643,7 +643,9 @@ func ExtractConflictVersions(ctx context.Context, repoDir, filename string) (Con
 		return ConflictData{}, err
 	}
 
-	cleanFilename := filepath.ToSlash(strings.TrimSpace(filename))
+	// Normalize both native separators and Windows-style backslashes so callers
+	// passing `pkg\file.go` still match Git's forward-slash index keys on POSIX.
+	cleanFilename := strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(filename)), `\`, "/")
 	if err := validateGitArg("file", cleanFilename); err != nil {
 		return ConflictData{}, err
 	}
@@ -694,7 +696,7 @@ func extractStagedVersions(ctx context.Context, repoDir, filename string, stages
 func extractInlineVersions(repoDir, filename string) (ConflictData, error) {
 	data := ConflictData{FileName: filename, Source: SourceInline, Regions: []ConflictRegion{}}
 
-	filePath := filepath.Join(repoDir, filename)
+	filePath := filepath.Join(repoDir, filepath.FromSlash(filename))
 	contentBytes, readErr := os.ReadFile(filePath)
 	if readErr != nil {
 		return data, fmt.Errorf("failed to read conflicted file %s: %w", filename, readErr)

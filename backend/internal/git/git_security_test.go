@@ -73,6 +73,18 @@ func TestExtractConflictVersions_NormalizesBackslashes(t *testing.T) {
 	if data.OurVersion == "" || data.TheirVersion == "" || data.BaseVersion == "" {
 		t.Fatalf("expected base/ours/theirs populated, got %+v", data)
 	}
+
+	// Inline fallback must also resolve backslash-separated paths cleanly.
+	inlineDir := t.TempDir()
+	inlineFile := filepath.Join(inlineDir, "pkg", "inline.go")
+	writeFile(t, inlineFile, "<<<<<<< ours\nreturn 1\n=======\nreturn 2\n>>>>>>> theirs\n")
+	inlineData, err := ExtractConflictVersions(context.Background(), inlineDir, `pkg\inline.go`)
+	if err != nil {
+		t.Fatalf("unexpected inline backslash error: %v", err)
+	}
+	if inlineData.Source != SourceInline || inlineData.FileName != "pkg/inline.go" {
+		t.Fatalf("expected inline source & forward-slash filename, got %+v", inlineData)
+	}
 }
 
 func runGitAllowFail(t *testing.T, dir string, args ...string) {
