@@ -316,6 +316,8 @@ function Suggestions() {
     .filter((item) => (item.resolutionId || '') && item.status !== 'failed')
 
   const keyStateRef = useRef(null)
+  // Identifies the resolution a first Enter armed, so the second Enter applies.
+  const confirmApplyTimer = useRef(null)
   useEffect(() => {
     keyStateRef.current = {
       actionable,
@@ -325,8 +327,11 @@ function Suggestions() {
       handleApprove,
       handlePreview,
       handleApply,
+      setItemAction,
     }
   })
+
+  useEffect(() => () => clearTimeout(confirmApplyTimer.current), [])
 
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -374,11 +379,31 @@ function Suggestions() {
             state.handlePreview(item, resId)
           }
           break
-        case 'Enter':
+        case 'Enter': {
           if (actions.inFlight) return
           event.preventDefault()
-          state.handleApply(item, resId)
+          // Enter writes to the working tree, so it must never fire on a
+          // single keystroke, and never before the resolution is approved.
+          if (resolution?.approvalStatus !== 'approved') {
+            state.setItemAction(resId, { error: 'Approve this resolution first (press "a").' })
+            break
+          }
+          if (actions.confirmApply) {
+            clearTimeout(confirmApplyTimer.current)
+            state.setItemAction(resId, { confirmApply: false })
+            state.handleApply(item, resId)
+            break
+          }
+          state.setItemAction(resId, { confirmApply: true, error: null })
+          clearTimeout(confirmApplyTimer.current)
+          confirmApplyTimer.current = setTimeout(() => {
+            setActionState((prev) => {
+              if (!prev[resId]?.confirmApply) return prev
+              return { ...prev, [resId]: { ...prev[resId], confirmApply: false } }
+            })
+          }, 5000)
           break
+        }
         default:
           break
       }
@@ -788,6 +813,13 @@ function Suggestions() {
                           ? 'Explicitly Approved'
                           : 'Explicitly Approve'}
                     </button>
+                  )}
+
+                  {/* KEYBOARD APPLY CONFIRMATION */}
+                  {itemActions.confirmApply && !isApplied && !isReverted && (
+                    <span className="revert-confirm-warning">
+                      Press Enter again to apply this patch to your working tree.
+                    </span>
                   )}
 
                   {/* APPLY BUTTON (Disabled before approval) */}

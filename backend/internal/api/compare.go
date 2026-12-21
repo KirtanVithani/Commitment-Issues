@@ -44,7 +44,6 @@ func applyComparisonToRun(run *runstate.Run, repo string, oursRef, theirsRef str
 func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 	mux.HandleFunc("/api/compare", func(w http.ResponseWriter, r *http.Request) {
 		var opts compare.Options
-		defaultRepo := "."
 		activate := false
 
 		switch r.Method {
@@ -54,9 +53,7 @@ func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 			if repo == "" {
 				repo = q.Get("repo")
 			}
-			if repo == "" {
-				repo = defaultRepo
-			}
+			repo = resolveRunRepo(run, repo)
 			base := q.Get("base")
 			if base == "" {
 				base = q.Get("baseRef")
@@ -85,10 +82,7 @@ func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 			if !decodeJSONBody(w, r, &req) {
 				return
 			}
-			repo := req.RepositoryRoot
-			if repo == "" {
-				repo = defaultRepo
-			}
+			repo := resolveRunRepo(run, req.RepositoryRoot)
 			activate = req.Activate
 			opts = compare.Options{
 				Repo1:     repo,

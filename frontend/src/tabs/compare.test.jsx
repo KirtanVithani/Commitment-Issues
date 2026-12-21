@@ -120,4 +120,32 @@ describe('Compare tab', () => {
 
     await waitFor(() => expect(screen.getByText(/COMPARE_REF_INVALID/)).toBeInTheDocument())
   })
+
+  it('initializes repositoryRoot from /api/repository before loading refs', async () => {
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/api/repository')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: { name: 'demo', path: '/workspace/demo' } }),
+        }
+      }
+      if (String(url).includes('/api/git/branches')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: [{ name: 'main', kind: 'branch' }] }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: baseResult }) }
+    })
+
+    render(<Compare />)
+
+    await waitFor(() => {
+      const branchCalls = globalThis.fetch.mock.calls.filter(([url]) => String(url).includes('/api/git/branches'))
+      expect(branchCalls.some(([url]) => String(url).includes('repositoryRoot=%2Fworkspace%2Fdemo'))).toBe(true)
+    })
+    expect(screen.getByLabelText(/Repository/i).value).toBe('/workspace/demo')
+  })
 })

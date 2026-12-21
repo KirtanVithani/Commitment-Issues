@@ -54,6 +54,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
               vscode.window.showInformationMessage(
                 `✓ Conflict resolved (verification score: ${result.score}/100)`
               );
+              statusBar?.showIdle();
               // The resolution was written to disk. Focus the target document
               // (so an open ci-proposed diff tab is not targeted) and reload
               // from disk, warning first if the buffer has unsaved edits.
@@ -74,17 +75,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             return applied;
           };
 
-          if (result.score >= threshold) {
+          if (getConfig().autoApplyAboveThreshold && result.score >= threshold) {
             await applyResolved();
           } else {
-            // Show diff for manual review
+            // Show diff and require explicit user confirmation before writing to disk.
             await showResolutionDiff(doc.uri, result.proposedContent, result.score);
-            const action = await vscode.window.showWarningMessage(
-              `CI: Resolution score ${result.score}/100 (below threshold ${threshold}). Review the diff and apply manually if satisfied.`,
-              'Apply Anyway',
-              'Dismiss'
-            );
-            if (action === 'Apply Anyway') {
+            const prompt =
+              result.score >= threshold
+                ? `CI: Resolution verified (${result.score}/100). Review the diff and apply to ${doc.fileName.split(/[\\/]/).pop()}?`
+                : `CI: Resolution score ${result.score}/100 (below threshold ${threshold}). Review the diff and apply manually if satisfied.`;
+            const actionLabel = result.score >= threshold ? 'Apply Resolution' : 'Apply Anyway';
+            const action =
+              result.score >= threshold
+                ? await vscode.window.showInformationMessage(prompt, actionLabel, 'Dismiss')
+                : await vscode.window.showWarningMessage(prompt, actionLabel, 'Dismiss');
+            if (action === actionLabel) {
               await applyResolved();
             }
           }
@@ -109,9 +114,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       });
       if (!theirs) return;
 
-      vscode.window.showInformationMessage(
-        `CI: Merge risk analysis for ${ours} → ${theirs} is available via: ci report --ours ${ours} --theirs ${theirs}`
+      const ciServer = server;
+      const summary = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `CI: Comparing ${ours} → ${theirs}...`,
+          cancellable: false,
+        },
+        async () => (ciServer ? ciServer.compareRefs(ours, theirs) : null)
       );
+      if (!summary) return;
+
+      const blocking =
+        summary.structuralCollisions +
+        summary.contentConflicts +
+        summary.addAddConflicts +
+        summary.deleteModifyConflicts +
+        summary.renameConflicts +
+        summary.binaryConflicts;
+      const risk = blocking === 0 ? 'Low' : blocking <= 3 ? 'Moderate' : 'High';
+      const detail = [
+        `${blocking} conflicting file(s) out of ${summary.totalFiles} changed.`,
+        `Structural collisions: ${summary.structuralCollisions}`,
+        `Content conflicts: ${summary.contentConflicts}`,
+        `Add/add: ${summary.addAddConflicts} · delete/modify: ${summary.deleteModifyConflicts} · rename: ${summary.renameConflicts} · binary: ${summary.binaryConflicts}`,
+        `One-sided edits — ours: ${summary.oursOnly} · theirs: ${summary.theirsOnly}`,
+        summary.errors > 0 ? `Analysis errors: ${summary.errors}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const action = await vscode.window.showInformationMessage(
+        `CI: ${risk} merge risk for ${ours} → ${theirs}`,
+        { modal: true, detail },
+        'Open Analysis UI'
+      );
+      if (action === 'Open Analysis UI' && ciServer) {
+        await vscode.env.openExternal(vscode.Uri.parse(ciServer.getBaseURL()));
+      }
     })
   );
 

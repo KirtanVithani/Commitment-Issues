@@ -162,3 +162,35 @@ func TestBuildPromptContext_EmptyReadme_NoSection(t *testing.T) {
 		t.Fatalf("Context should not contain README section when readme is empty:\n%s", ir.Context)
 	}
 }
+
+func TestBuildPromptContext_ReconciledDeclCollisionPopulatesFunctions(t *testing.T) {
+	baseFn := parser.CodeElement{
+		Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+		Content: `function greet(name) { return "Hello, " + name; }`,
+	}
+	oursFn := parser.CodeElement{
+		Name: "greet", Kind: "Function", File: "app.js", Signature: "(person)", Line: 1,
+		Content: `function greet(person) { return "Hello, " + person; }`,
+	}
+	theirsFn := parser.CodeElement{
+		Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+		Content: "function greet(name) { return `Hello, ${name}!`; }",
+	}
+
+	ours := parser.ASTContext{Functions: []parser.CodeElement{oursFn}}
+	theirs := parser.ASTContext{Functions: []parser.CodeElement{theirsFn}}
+	base := parser.ASTContext{Functions: []parser.CodeElement{baseFn}}
+
+	diff := semantic.GenerateSmartDiff(t.Context(), base, ours, theirs)
+	if len(diff.Collisions) != 1 {
+		t.Fatalf("expected 1 collision, got %d", len(diff.Collisions))
+	}
+
+	graph := semantic.BuildSemanticGraph(parser.ASTContext{Functions: []parser.CodeElement{oursFn, theirsFn}})
+	scope := semantic.ComputeConflictScope(graph, diff.Collisions)
+	ir := BuildPromptContext("repo", "", []string{"app.js"}, scope, ours, theirs)
+
+	if len(ir.Functions) == 0 {
+		t.Fatalf("expected non-empty PromptContext.Functions for reconciled collision; scope=%+v", scope)
+	}
+}

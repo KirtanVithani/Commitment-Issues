@@ -18,6 +18,10 @@ inputs:
     description: 'Exit 1 if any conflict cannot be auto-resolved'
     default: 'true'
     required: false
+  auto-apply:
+    description: 'Automatically write resolutions meeting min-score to disk (requires contents: write permission; defaults to false dry-run)'
+    default: 'false'
+    required: false
 
 runs:
   using: 'composite'
@@ -36,12 +40,15 @@ runs:
         AI_API_KEY: ${{ inputs.api-key }}
         MIN_SCORE: ${{ inputs.min-score }}
         EXIT_ON_FAILURE: ${{ inputs.exit-on-failure }}
+        AUTO_APPLY: ${{ inputs.auto-apply }}
       run: |
         extra_flags=()
+        if [ "$AUTO_APPLY" = "true" ]; then
+          extra_flags+=("--auto-apply")
+        fi
         if [ "$EXIT_ON_FAILURE" = "true" ]; then
           extra_flags+=("--exit-on-failure")
         fi
         ci resolve \
-          --auto-apply \
           --min-verification-score "$MIN_SCORE" \
           "${extra_flags[@]}"

@@ -294,3 +294,133 @@ func TestHandleAnalysisRefresh_RejectsEscapeAndPropagatesErrors(t *testing.T) {
 	_ = git.SourceInline
 	_ = promptcontext.FileAnalysis{}
 }
+
+func TestCORS_RejectsCrossOriginMutation(t *testing.T) {
+	handler := NewHandler(runstate.NewRun(), runstate.NewHistory(10))
+
+	// A "simple" cross-site POST (text/plain, no preflight) must not execute.
+	evil := httptest.NewRequest(http.MethodPost, "/api/analysis/refresh",
+		strings.NewReader(`{"repositoryRoot":".","file":"x.go"}`))
+	evil.Header.Set("Content-Type", "text/plain")
+	evil.Header.Set("Origin", "https://evil.example")
+	rrEvil := httptest.NewRecorder()
+	handler.ServeHTTP(rrEvil, evil)
+	if rrEvil.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin mutation: got %d, want %d", rrEvil.Code, http.StatusForbidden)
+	}
+	if got := rrEvil.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("cross-origin mutation must not receive ACAO, got %q", got)
+	}
+
+	// A loopback-origin mutation is still allowed through the CORS layer.
+	local := httptest.NewRequest(http.MethodPost, "/api/analysis/refresh",
+		strings.NewReader(`{"repositoryRoot":".","file":"x.go"}`))
+	local.Header.Set("Content-Type", "application/json")
+	local.Header.Set("Origin", "http://localhost:5173")
+	rrLocal := httptest.NewRecorder()
+	handler.ServeHTTP(rrLocal, local)
+	if rrLocal.Code == http.StatusForbidden && strings.Contains(rrLocal.Body.String(), "FORBIDDEN_ORIGIN") {
+		t.Errorf("loopback-origin mutation was rejected as cross-origin")
+	}
+}
+
+func TestHostGuard_RejectsRebindingHost(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	guard := hostGuardMiddleware(next, map[string]bool{
+		"localhost": true, "127.0.0.1": true, "::1": true, "[::1]": true, "": true,
+	})
+
+	allowed := []string{"127.0.0.1:8080", "localhost:8080", "[::1]:8080", "127.0.0.1"}
+	for _, host := range allowed {
+		req := httptest.NewRequest(http.MethodGet, "/api/repository", nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		guard.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Errorf("Host %q should be allowed, got %d", host, rr.Code)
+		}
+	}
+
+	for _, host := range []string{"attacker.example", "attacker.example:8080", "evil.test"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/repository", nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		guard.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Errorf("Host %q should be rejected (DNS rebinding), got %d", host, rr.Code)
+		}
+	}
+}
+
+func TestAPIResponses_AreNotCacheable(t *testing.T) {
+	handler := NewHandler(runstate.NewRun(), runstate.NewHistory(10))
+	req := httptest.NewRequest(http.MethodGet, "/api/repository", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("API response Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestCompareAndBranches_ResolveDotAgainstRegisteredWorkspace(t *testing.T) {
+	repo, _, handler, _ := setupTestServerWithConflict(t, "dot.js", "a\n")
+
+	// "?" / "." must resolve to the scanned workspace root rather than 403ing,
+	// while explicit outside paths still return 403.
+	reqBranches := httptest.NewRequest(http.MethodGet, "/api/git/branches?repositoryRoot=.", nil)
+	rrBranches := httptest.NewRecorder()
+	handler.ServeHTTP(rrBranches, reqBranches)
+	if rrBranches.Code != http.StatusOK {
+		t.Fatalf("GET /api/git/branches?repositoryRoot=. got %d (%s), want 200 (repo=%s)", rrBranches.Code, rrBranches.Body.String(), repo)
+	}
+
+	rrCompare := doPostJSON(t, handler, "/api/compare", map[string]any{
+		"repositoryRoot": ".",
+		"oursRef":        "nonexistent-branch-a",
+		"theirsRef":      "nonexistent-branch-b",
+	})
+	if rrCompare.Code == http.StatusForbidden {
+		t.Fatalf("POST /api/compare with repositoryRoot=\".\" should resolve to active workspace, got 403: %s", rrCompare.Body.String())
+	}
+}
+
+func TestCORS_RejectsCrossSiteExpensiveGets(t *testing.T) {
+	handler := NewHandler(runstate.NewRun(), runstate.NewHistory(10))
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		header string
+		value  string
+	}{
+		{"suggestions non-loopback origin", http.MethodGet, "/api/suggestions", "Origin", "https://evil.example"},
+		{"suggestions sec-fetch-site cross-site", http.MethodGet, "/api/suggestions", "Sec-Fetch-Site", "cross-site"},
+		{"compare GET sec-fetch-site cross-site", http.MethodGet, "/api/compare?ours=a&theirs=b", "Sec-Fetch-Site", "cross-site"},
+		{"mutation sec-fetch-site cross-site", http.MethodPost, "/api/analysis/refresh", "Sec-Fetch-Site", "cross-site"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set(tc.header, tc.value)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("%s: got %d, want 403 (%s)", tc.name, rr.Code, rr.Body.String())
+			}
+		})
+	}
+
+	// Same-origin / loopback GET /api/suggestions remains allowed.
+	okReq := httptest.NewRequest(http.MethodGet, "/api/suggestions", nil)
+	okReq.Header.Set("Origin", "http://localhost:5173")
+	okReq.Header.Set("Sec-Fetch-Site", "same-site")
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code == http.StatusForbidden {
+		t.Fatalf("loopback same-site GET /api/suggestions was unexpectedly rejected: %s", okRec.Body.String())
+	}
+}

@@ -258,17 +258,17 @@ func GenerateSmartDiff(ctx context.Context, base, ours, theirs parser.ASTContext
 }
 
 // reconcileDeclarationCollisions detects structural collisions on
-// declarations whose SIGNATURE changed on both branches — the case the
-// identity-keyed diff above is blind to (base identity vanishes on both
-// sides, which otherwise renders as a false "deleted + two independent adds"
-// pair).
+// declarations where at least one branch modified the signature while the other
+// also modified the body or signature — cases the identity-keyed diff above is
+// blind to (changing a signature changes SymbolIdentity, turning an edit into
+// a base DELETED + new ADDED rather than colliding with the other branch).
 //
-// The precise rule: for a declaration (same file, scope, kind, name), the
-// base must hold exactly one element, both sides must hold exactly one
-// element whose identity is NOT in the base, and the two new-identity
-// elements must differ. That single logical change is reported as ONE
-// collision (Identity = "decl|" + DeclarationKey) and the false per-identity
-// ADDED/DELETED entries are removed from both change lists.
+// The precise rule: for a declaration (same file, scope, kind, name), base,
+// ours, and theirs must each hold exactly one element, at least one side must
+// carry a non-base identity, BOTH sides must differ from base content, and the
+// two side elements must differ from each other. That single logical change is
+// reported as ONE collision (Identity = "decl|" + DeclarationKey) and the
+// per-identity ADDED/DELETED/UPDATED entries are removed from both change lists.
 func reconcileDeclarationCollisions(result SmartDiffResult, base, ours, theirs parser.ASTContext) SmartDiffResult {
 	type group struct {
 		base, our, their map[string]parser.CodeElement // identity -> element
@@ -323,14 +323,15 @@ func reconcileDeclarationCollisions(result SmartDiffResult, base, ours, theirs p
 		}
 		_, ourInBase := g.base[ourNewID]
 		_, theirInBase := g.base[theirNewID]
-		if ourInBase || theirInBase {
-			// At least one side kept the base identity: the identity-keyed pass
+		if ourInBase && theirInBase {
+			// Both sides kept the base identity: the identity-keyed pass
 			// already handled any collision or update for this declaration.
 			continue
 		}
-		// Element at the same decl key on each side, with distinct identity per
-		// side and one base element: identity pass reported base DELETED on both
-		// sides plus two independent ADDED entries — the blind spot.
+		if ourEl.Content == baseEl.Content || theirEl.Content == baseEl.Content {
+			// Only one branch touched this declaration; preserve its ADDED/DELETED entry.
+			continue
+		}
 		if ourEl.Content == theirEl.Content {
 			continue // both sides converged on the same result
 		}
@@ -536,6 +537,20 @@ func sortSemanticGraph(g *SemanticGraph) {
 	sort.SliceStable(g.Edges, func(i, j int) bool { return g.Edges[i].ID < g.Edges[j].ID })
 }
 
+// nodeDeclarationKey derives the "decl|<DeclarationKey>" lookup key from a graph
+// node's Identity so declaration-reconciled collisions match any variant of
+// that declaration's signature in the merged graph.
+func nodeDeclarationKey(node SemanticNode) string {
+	if node.Identity == "" {
+		return ""
+	}
+	parts := strings.SplitN(node.Identity, "|", 5)
+	if len(parts) == 5 {
+		return "decl|" + strings.Join(parts[:4], "|")
+	}
+	return fmt.Sprintf("decl|||%s|%s", node.Kind, node.Name)
+}
+
 func ComputeConflictScope(graph SemanticGraph, collisions []DiffItem) ConflictScope {
 	if len(graph.Nodes) == 0 {
 		return ConflictScope{Nodes: []SemanticNode{}, Edges: []SemanticEdge{}}
@@ -543,10 +558,14 @@ func ComputeConflictScope(graph SemanticGraph, collisions []DiffItem) ConflictSc
 
 	nodeByID := make(map[string]SemanticNode, len(graph.Nodes))
 	nodeByKey := make(map[string]SemanticNode, len(graph.Nodes))
+	nodesByDeclKey := make(map[string][]SemanticNode, len(graph.Nodes))
 	for _, node := range graph.Nodes {
 		nodeByID[node.ID] = node
 		if node.Identity != "" {
 			nodeByKey[node.Identity] = node
+			if dk := nodeDeclarationKey(node); dk != "" {
+				nodesByDeclKey[dk] = append(nodesByDeclKey[dk], node)
+			}
 		}
 		fallbackKey := semanticNodeKey(node.Kind, node.Name)
 		if _, exists := nodeByKey[fallbackKey]; !exists {
@@ -582,20 +601,24 @@ func ComputeConflictScope(graph SemanticGraph, collisions []DiffItem) ConflictSc
 		return CompareDiffItems(seedCollisions[i], seedCollisions[j]) < 0
 	})
 	for _, collision := range seedCollisions {
-		var root SemanticNode
-		var found bool
-		if collision.Identity != "" {
+		var roots []SemanticNode
+		if strings.HasPrefix(collision.Identity, "decl|") {
+			roots = nodesByDeclKey[collision.Identity]
+		} else if collision.Identity != "" {
 			// Precise identity from the collision must match exactly.
-			root, found = nodeByKey[collision.Identity]
+			if root, found := nodeByKey[collision.Identity]; found {
+				roots = []SemanticNode{root}
+			}
 		} else {
 			// Collision has no identity: use DiffKey(collision) first, then fall
 			// back to the legacy kind:name key for the collision.
-			root, found = nodeByKey[DiffKey(collision)]
-			if !found {
-				root, found = nodeByKey[semanticNodeKey(collision.Kind, collision.Name)]
+			if root, found := nodeByKey[DiffKey(collision)]; found {
+				roots = []SemanticNode{root}
+			} else if root, found := nodeByKey[semanticNodeKey(collision.Kind, collision.Name)]; found {
+				roots = []SemanticNode{root}
 			}
 		}
-		if found {
+		for _, root := range roots {
 			if _, seen := visited[root.ID]; !seen {
 				visited[root.ID] = struct{}{}
 				queue = append(queue, root.ID)

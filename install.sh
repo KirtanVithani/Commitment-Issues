@@ -25,50 +25,63 @@ if [ ! -w "$INSTALL_DIR" ]; then
   mkdir -p "$INSTALL_DIR"
 fi
 
+DEST_NAME="ci"
+SOURCE_BIN="./commitment-issues"
+if [ "$OS" = "windows" ]; then
+  DEST_NAME="ci.exe"
+  SOURCE_BIN="./commitment-issues.exe"
+fi
+
 echo "Installing $BINARY ($OS/$ARCH)..."
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
-TMP_BIN="$TMP_DIR/$BINARY"
+TMP_BIN="$TMP_DIR/$ASSET"
 
-# Verify the published checksum when the release ships one (make dist writes
-# SHA256SUMS). A mismatch always aborts; a missing manifest only warns.
+# Verify the published SHA-256 checksum fail-closed before installing.
 verify_checksum() {
   local file="$1" asset="$2" want got
-  if curl -fsSL "$REPO/releases/download/$VERSION/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" 2>/dev/null && [ -s "$TMP_DIR/SHA256SUMS" ]; then
-    want=$(grep -E "[[:space:]]\*?${asset}$" "$TMP_DIR/SHA256SUMS" | awk '{print $1}' | head -n1)
-    if [ -z "$want" ]; then
-      echo "⚠ $asset is not listed in SHA256SUMS; skipping verification."
-      return 0
-    fi
-    if command -v sha256sum >/dev/null 2>&1; then
-      got=$(sha256sum "$file" | awk '{print $1}')
-    else
-      got=$(shasum -a 256 "$file" | awk '{print $1}')
-    fi
-    if [ "$got" != "$want" ]; then
-      echo "✗ Checksum mismatch for $asset"
-      echo "  expected: $want"
-      echo "  actual:   $got"
-      exit 1
-    fi
-    echo "✓ Checksum verified"
-  else
-    echo "⚠ No SHA256SUMS published for $VERSION; skipping checksum verification."
+  if ! curl -fsSL "$REPO/releases/latest/download/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" || [ ! -s "$TMP_DIR/SHA256SUMS" ]; then
+    echo "✗ Failed to download release SHA256SUMS; aborting installation."
+    exit 1
   fi
-}
 
-ASSET="${BINARY}-${OS}-${ARCH}"
-[ "$OS" = "windows" ] && ASSET="${ASSET}.exe"
+  want=$(awk -v asset="$asset" '{f=$NF; sub(/^\*/, "", f); if (f == asset) {print $1; exit}}' "$TMP_DIR/SHA256SUMS")
+  if [ -z "$want" ]; then
+    echo "✗ $asset is not listed in SHA256SUMS; aborting installation."
+    exit 1
+  fi
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$file" | awk '{print $1}')
+  elif command -v shasum >/dev/null 2>&1; then
+    got=$(shasum -a 256 "$file" | awk '{print $1}')
+  else
+    echo "✗ Neither sha256sum nor shasum found; cannot verify release checksum."
+    exit 1
+  fi
+
+  if [ "$got" != "$want" ]; then
+    echo "✗ Checksum mismatch for $asset"
+    echo "  expected: $want"
+    echo "  actual:   $got"
+    exit 1
+  fi
+  echo "✓ Checksum verified"
+}
 
 if curl -fsSL "$URL" -o "$TMP_BIN" 2>/dev/null && [ -s "$TMP_BIN" ]; then
   verify_checksum "$TMP_BIN" "$ASSET"
   chmod +x "$TMP_BIN"
-  mv "$TMP_BIN" "$INSTALL_DIR/ci"
-  echo "✓ Installed to $INSTALL_DIR/ci"
+  mv "$TMP_BIN" "$INSTALL_DIR/$DEST_NAME"
+  echo "✓ Installed to $INSTALL_DIR/$DEST_NAME"
   echo "Run 'ci mergetool --install' to configure git mergetool integration."
 else
   echo "Release asset not found or download failed. Building from source via 'make build'..."
+  if [ ! -f Makefile ]; then
+    echo "✗ Release download failed and no source checkout (Makefile) is present."
+    exit 1
+  fi
   make build
-  cp ./commitment-issues "$INSTALL_DIR/ci"
-  echo "✓ Built and installed to $INSTALL_DIR/ci"
+  cp "$SOURCE_BIN" "$INSTALL_DIR/$DEST_NAME"
+  echo "✓ Built and installed to $INSTALL_DIR/$DEST_NAME"
 fi

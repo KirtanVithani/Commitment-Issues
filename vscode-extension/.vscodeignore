@@ -3,5 +3,10 @@
 node_modules/**
 src/**
 tsconfig.json
+package-lock.json
 **/*.map
 out/**/*.d.ts
+
+.eslintrc.json
+.vscode/**
+*.tsbuildinfo

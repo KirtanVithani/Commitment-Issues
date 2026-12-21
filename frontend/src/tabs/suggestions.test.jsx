@@ -340,5 +340,41 @@ describe('Suggestions Tab', () => {
       expect.anything()
     )
   })
+
+  it('requires approval and a second Enter before applying from the keyboard', async () => {
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+    await screen.findByText('src/calc.js')
+
+    // Enter on an unapproved resolution must not reach the apply endpoint.
+    fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/apply'),
+      expect.anything()
+    )
+
+    fireEvent.keyDown(document.body, { key: 'a', code: 'KeyA' })
+    await waitFor(() => expect(screen.getByText(/Explicitly Approved/i)).toBeInTheDocument())
+
+    // First Enter only arms the confirmation; the patch is not written.
+    fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/apply'),
+      expect.anything()
+    )
+    expect(await screen.findByText(/Press Enter again/i)).toBeInTheDocument()
+
+    // Second Enter applies.
+    fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
+    await waitFor(() =>
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/api/resolutions/res-1/apply'),
+        expect.anything()
+      )
+    )
+  })
 })
 

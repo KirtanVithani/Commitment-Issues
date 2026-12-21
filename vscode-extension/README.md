@@ -9,7 +9,7 @@ AI-powered Git merge conflict resolution using AST-aware semantic analysis.
 Install the `commitment-issues` binary first:
 ```bash
 # macOS/Linux
-curl -fsSL https://raw.githubusercontent.com/YOUR_USERNAME/Commitment-Issues/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/devlup-labs/Commitment-Issues/main/install.sh | bash
 
 # Or build from source
 make build
@@ -21,8 +21,7 @@ make build
 2. Open a conflicted file — the extension auto-detects conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
 3. Click the **$(git-merge) CI** button in the editor title bar, or run:
    - `CI: Resolve Conflict in Current File` from the Command Palette.
-4. If the local verification score is at or above your configured threshold (default: 80), the resolution is automatically applied.
-5. If the verification score is below threshold, a diff viewer opens showing the suggested resolution alongside the original so you can review and apply manually.
+4. Review the proposed diff in the side-by-side viewer and confirm applying it (or set `commitmentIssues.autoApplyAboveThreshold` to `true` to apply automatically when the verification score meets `commitmentIssues.minVerificationScore`).
 
 ## Configuration
 
@@ -31,6 +30,7 @@ make build
 | `commitmentIssues.binaryPath` | `""` | Path to `commitment-issues` binary (auto-detects from PATH if empty) |
 | `commitmentIssues.provider` | `"ollama"` | AI provider (`ollama`, `gemini`, `groq`) |
 | `commitmentIssues.model` | `""` | Model name override |
-| `commitmentIssues.minVerificationScore` | `80` | Minimum score (0-100) to auto-apply |
+| `commitmentIssues.minVerificationScore` | `80` | Score threshold (0-100) used when `autoApplyAboveThreshold` is enabled |
+| `commitmentIssues.autoApplyAboveThreshold` | `false` | Apply automatically without prompting when score meets `minVerificationScore` |
 | `commitmentIssues.serverPort` | `8081` | Background analysis server port |
 | `commitmentIssues.autoDetectConflicts` | `true` | Show status bar and prompt on opening conflict files |

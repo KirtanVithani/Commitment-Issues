@@ -33,6 +33,7 @@ jobs:
         working-directory: frontend
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
           npm run lint
           npm test
           npm run build
@@ -50,5 +51,6 @@ jobs:
         working-directory: vscode-extension
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
           npm run lint
           npm run compile

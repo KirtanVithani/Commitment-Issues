@@ -21,12 +21,20 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var port string
+var (
+	port        string
+	allowRemote bool
+)
 
 var serveCmd = &cobra.Command{
 	Use:   "serve",
 	Short: "Start the interactive AST dependency graph visualization server",
 	RunE: func(cmd *cobra.Command, args []string) error {
+		listenAddr := normalizeListenAddr(port)
+		if err := validateListenAddr(listenAddr, allowRemote); err != nil {
+			return err
+		}
+
 		// Default uniformly to the current directory: running `serve` from the
 		// repository root previously looked for a non-existent ../conflicts.
 		targetPath := "."
@@ -122,13 +130,33 @@ var serveCmd = &cobra.Command{
 			run.SetCacheStats(cfg.ASTCache.Stats())
 		}
 
-		listenAddr := normalizeListenAddr(port)
 		fmt.Printf("🚀 Starting Graph Server on http://%s\n", listenAddr)
 		if embeddedFS != nil {
 			api.SetStaticFS(embeddedFS)
 		}
 		return api.StartGraphServer(ctx, run, history, listenAddr)
 	},
+}
+
+// validateListenAddr refuses non-loopback bindings unless --allow-remote is
+// explicitly passed so local repository data and endpoints are not exposed on
+// LAN/public interfaces by accident.
+func validateListenAddr(listenAddr string, allowRemote bool) error {
+	if allowRemote {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
+	}
+	trimmed := strings.Trim(host, "[]")
+	if strings.EqualFold(trimmed, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(trimmed); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("refusing to bind non-loopback address %q without --allow-remote", listenAddr)
 }
 
 // normalizeListenAddr defaults bare port strings (":8080" or "8080") to
@@ -163,5 +191,6 @@ func collisionCountFor(run *runstate.Run, repoRoot string) int {
 
 func init() {
 	serveCmd.Flags().StringVarP(&port, "port", "p", ":8080", "Port to serve graph web UI")
+	serveCmd.Flags().BoolVar(&allowRemote, "allow-remote", false, "Allow binding a non-loopback network interface")
 	rootCmd.AddCommand(serveCmd)
 }

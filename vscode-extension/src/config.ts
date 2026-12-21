@@ -5,6 +5,7 @@ export interface CIConfig {
   provider: 'ollama' | 'gemini' | 'groq';
   model: string;
   minVerificationScore: number;
+  autoApplyAboveThreshold: boolean;
   serverPort: number;
   autoDetectConflicts: boolean;
 }
@@ -16,6 +17,7 @@ export function getConfig(): CIConfig {
     provider: cfg.get<'ollama' | 'gemini' | 'groq'>('provider', 'ollama'),
     model: cfg.get<string>('model', ''),
     minVerificationScore: cfg.get<number>('minVerificationScore', 80),
+    autoApplyAboveThreshold: cfg.get<boolean>('autoApplyAboveThreshold', false),
     serverPort: cfg.get<number>('serverPort', 8081),
     autoDetectConflicts: cfg.get<boolean>('autoDetectConflicts', true),
   };

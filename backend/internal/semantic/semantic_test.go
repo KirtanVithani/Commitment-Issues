@@ -736,3 +736,128 @@ func TestBuildSignatureMap_Empty(t *testing.T) {
 		t.Errorf("expected empty map for empty context")
 	}
 }
+
+func TestGenerateSmartDiff_DeclarationCollisionMatrix(t *testing.T) {
+	baseFn := parser.CodeElement{
+		Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+		Content: `function greet(name) { return "Hello, " + name; }`,
+	}
+	cases := []struct {
+		name           string
+		oursFn         parser.CodeElement
+		theirsFn       parser.CodeElement
+		wantCollisions int
+		wantOurChanges int
+		wantTheirChgs  int
+	}{
+		{
+			name: "signature changed on ours, body changed on theirs",
+			oursFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(person)", Line: 1,
+				Content: `function greet(person) { return "Hello, " + person; }`,
+			},
+			theirsFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+				Content: "function greet(name) { return `Hello, ${name}!`; }",
+			},
+			wantCollisions: 1,
+		},
+		{
+			name: "body changed on ours, signature changed on theirs",
+			oursFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+				Content: "function greet(name) { return `Hello, ${name}!`; }",
+			},
+			theirsFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(person)", Line: 1,
+				Content: `function greet(person) { return "Hello, " + person; }`,
+			},
+			wantCollisions: 1,
+		},
+		{
+			name: "signature changed on both sides",
+			oursFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(person)", Line: 1,
+				Content: `function greet(person) { return "Hello, " + person; }`,
+			},
+			theirsFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(user)", Line: 1,
+				Content: `function greet(user) { return "Hi, " + user; }`,
+			},
+			wantCollisions: 1,
+		},
+		{
+			name: "body changed on both sides with same signature",
+			oursFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+				Content: `function greet(name) { return "Hi, " + name; }`,
+			},
+			theirsFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+				Content: "function greet(name) { return `Hello, ${name}!`; }",
+			},
+			wantCollisions: 1,
+		},
+		{
+			name: "signature changed on ours only while theirs untouched",
+			oursFn: parser.CodeElement{
+				Name: "greet", Kind: "Function", File: "app.js", Signature: "(person)", Line: 1,
+				Content: `function greet(person) { return "Hello, " + person; }`,
+			},
+			theirsFn:       baseFn,
+			wantCollisions: 0,
+			wantOurChanges: 2,
+			wantTheirChgs:  0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := GenerateSmartDiff(
+				context.Background(),
+				parser.ASTContext{Functions: []parser.CodeElement{baseFn}},
+				parser.ASTContext{Functions: []parser.CodeElement{tc.oursFn}},
+				parser.ASTContext{Functions: []parser.CodeElement{tc.theirsFn}},
+			)
+			if len(res.Collisions) != tc.wantCollisions {
+				t.Fatalf("collisions = %d, want %d (ours=%+v theirs=%+v)", len(res.Collisions), tc.wantCollisions, res.OurChanges, res.TheirChanges)
+			}
+			if len(res.OurChanges) != tc.wantOurChanges {
+				t.Fatalf("ourChanges = %d, want %d (%+v)", len(res.OurChanges), tc.wantOurChanges, res.OurChanges)
+			}
+			if len(res.TheirChanges) != tc.wantTheirChgs {
+				t.Fatalf("theirChanges = %d, want %d (%+v)", len(res.TheirChanges), tc.wantTheirChgs, res.TheirChanges)
+			}
+		})
+	}
+}
+
+func TestComputeConflictScope_DeclReconciledCollisionIncludesGraphNodes(t *testing.T) {
+	baseFn := parser.CodeElement{
+		Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+		Content: `function greet(name) { return "Hello, " + name; }`,
+	}
+	oursFn := parser.CodeElement{
+		Name: "greet", Kind: "Function", File: "app.js", Signature: "(person)", Line: 1,
+		Content: `function greet(person) { return "Hello, " + person; }`,
+	}
+	theirsFn := parser.CodeElement{
+		Name: "greet", Kind: "Function", File: "app.js", Signature: "(name)", Line: 1,
+		Content: "function greet(name) { return `Hello, ${name}!`; }",
+	}
+	diff := GenerateSmartDiff(
+		context.Background(),
+		parser.ASTContext{Functions: []parser.CodeElement{baseFn}},
+		parser.ASTContext{Functions: []parser.CodeElement{oursFn}},
+		parser.ASTContext{Functions: []parser.CodeElement{theirsFn}},
+	)
+	if len(diff.Collisions) != 1 {
+		t.Fatalf("expected 1 collision, got %d", len(diff.Collisions))
+	}
+
+	graph := BuildSemanticGraph(parser.ASTContext{Functions: []parser.CodeElement{oursFn, theirsFn}})
+	scope := ComputeConflictScope(graph, diff.Collisions)
+	if len(scope.Nodes) == 0 {
+		t.Fatalf("expected non-empty conflict scope for reconciled collision %q", diff.Collisions[0].Identity)
+	}
+}

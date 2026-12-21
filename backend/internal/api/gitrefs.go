@@ -27,12 +27,7 @@ func registerGitRefHandlers(mux *http.ServeMux, run *runstate.Run) {
 		if repo == "" {
 			repo = r.URL.Query().Get("repo")
 		}
-		if repo == "" && run != nil {
-			repo = run.GetRepositoryMetadata().Path
-		}
-		if repo == "" {
-			repo = "."
-		}
+		repo = resolveRunRepo(run, repo)
 		if !ensureRepoAllowed(w, run, repo) {
 			return
 		}

@@ -4,8 +4,9 @@ import react from '@vitejs/plugin-react'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
-  // Ensure the automatic JSX runtime is used in every transform (including
-  // Vitest), so components do not need `import React`.
+  // Vitest's bundled Vite still honours these transform options, and without
+  // them the tests fail with "React is not defined" (Vite 8 builds ignore the
+  // block in favour of oxc and only warn about it).
   esbuild: {
     jsx: 'automatic',
     jsxImportSource: 'react',

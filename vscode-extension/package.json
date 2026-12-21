@@ -10,6 +10,11 @@
   "categories": ["SCM Providers", "Other"],
   "keywords": ["git", "merge", "conflict", "AI", "AST", "semantic"],
   "icon": "resources/icon.png",
+  "license": "MIT",
+  "homepage": "https://github.com/devlup-labs/Commitment-Issues#readme",
+  "bugs": {
+    "url": "https://github.com/devlup-labs/Commitment-Issues/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/devlup-labs/Commitment-Issues"
@@ -92,7 +97,12 @@
           "default": 80,
           "minimum": 0,
           "maximum": 100,
-          "description": "Minimum verification score (0-100) to auto-apply a resolution. Below this, shows a diff for manual review."
+          "description": "Minimum verification score (0-100) considered high confidence when autoApplyAboveThreshold is enabled."
+        },
+        "commitmentIssues.autoApplyAboveThreshold": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically write resolutions to disk without confirmation when score meets minVerificationScore. When false, always preview the diff and prompt before applying."
         },
         "commitmentIssues.serverPort": {
           "type": "number",

@@ -21,22 +21,26 @@ jobs:
             goos: linux
             goarch: amd64
             asset: commitment-issues-linux-amd64
-            cgo_flags: ''
+          - runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            asset: commitment-issues-linux-arm64
           - runner: macos-latest
             goos: darwin
             goarch: arm64
             asset: commitment-issues-darwin-arm64
-            cgo_flags: ''
-          - runner: macos-latest
+          - runner: macos-15-intel
             goos: darwin
             goarch: amd64
             asset: commitment-issues-darwin-amd64
-            cgo_flags: '-arch x86_64'
           - runner: windows-latest
             goos: windows
             goarch: amd64
             asset: commitment-issues-windows-amd64.exe
-            cgo_flags: ''
+          - runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            asset: commitment-issues-windows-arm64.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -66,8 +70,6 @@ jobs:
           CGO_ENABLED: '1'
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_CFLAGS: ${{ matrix.cgo_flags }}
-          CGO_LDFLAGS: ${{ matrix.cgo_flags }}
           BUILD_VERSION: ${{ github.ref_name }}
         run: |
           mkdir -p dist

@@ -37,6 +37,25 @@ func registeredRepoRoots(run *runstate.Run) []string {
 	return roots
 }
 
+// resolveRunRepo resolves an omitted or "." repository argument against the
+// active run's registered workspace so default frontend requests work when the
+// server was started against a repository path outside its current working
+// directory. Explicit non-dot paths are preserved verbatim for validation.
+func resolveRunRepo(run *runstate.Run, requested string) string {
+	if requested != "" && requested != "." {
+		return requested
+	}
+	if run != nil {
+		if meta := run.GetRepositoryMetadata(); meta.Path != "" {
+			return meta.Path
+		}
+		if roots := registeredRepoRoots(run); len(roots) > 0 {
+			return roots[0]
+		}
+	}
+	return "."
+}
+
 // ensureRepoAllowed rejects requests targeting an arbitrary local filesystem
 // directory when the run already scopes to one or more registered repositories.
 func ensureRepoAllowed(w http.ResponseWriter, run *runstate.Run, targetRepo string) bool {

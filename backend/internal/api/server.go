@@ -124,6 +124,11 @@ func setSecurityHeaders(w http.ResponseWriter) {
 func securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
+		// Repository metadata and analysis are per-run and must never be
+		// replayed from a browser or intermediary cache.
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -149,8 +154,31 @@ func isLoopbackOrigin(raw string) bool {
 	return false
 }
 
+// isMutatingMethod reports whether a method can change server or on-disk state.
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+// isSideEffectRoute reports routes that mutate state or invoke expensive/local
+// operations (git comparison or AI suggestions) even when triggered via GET.
+func isSideEffectRoute(r *http.Request) bool {
+	if isMutatingMethod(r.Method) {
+		return true
+	}
+	return r.URL.Path == "/api/suggestions" || r.URL.Path == "/api/compare"
+}
+
 // corsMiddleware restricts cross-origin browser requests strictly to loopback
 // origins (dev frontend/preview servers) and omits ACAO headers otherwise.
+//
+// Mutating requests and side-effectful routes carrying a non-loopback Origin or
+// Sec-Fetch-Site: cross-site are rejected outright so external sites cannot
+// trigger writes, git comparisons, or paid LLM calls via simple requests.
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Origin")
@@ -164,6 +192,43 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if r.Method == http.MethodOptions {
 			// Preflight: no body, no handler dispatch.
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		crossOrigin := origin != "" && !isLoopbackOrigin(origin)
+		crossSiteFetch := strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site")
+		if (crossOrigin || crossSiteFetch) && isSideEffectRoute(r) {
+			writeError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN",
+				"cross-origin state changes are not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// loopbackHostNames are the Host values a browser may legitimately use to reach
+// a loopback-only server.
+var loopbackHostNames = map[string]bool{
+	"localhost": true,
+	"127.0.0.1": true,
+	"::1":       true,
+	"[::1]":     true,
+	"":          true, // HTTP/1.0 and tests may omit Host
+}
+
+// hostGuardMiddleware rejects requests whose Host header is not the interface
+// the server was told to listen on. Without it, a DNS-rebinding page can point
+// an attacker-controlled hostname at 127.0.0.1 and reach the API with same-origin
+// semantics, which no CORS policy can prevent.
+func hostGuardMiddleware(next http.Handler, allowed map[string]bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if !allowed[host] {
+			writeError(w, http.StatusForbidden, "FORBIDDEN_HOST",
+				"unexpected Host header; this server only answers on its listen address")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -201,10 +266,23 @@ func StartGraphServer(ctx context.Context, run *runstate.Run, history *runstate.
 		history = runstate.NewHistory(runstate.DefaultHistoryLimit)
 	}
 
-	mux := NewHandler(run, history)
+	handler := NewHandler(run, history)
+	// Accept the loopback names plus whichever interface we were told to bind.
+	allowedHosts := map[string]bool{}
+	for name := range loopbackHostNames {
+		allowedHosts[name] = true
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		host = strings.ToLower(strings.Trim(host, "[]"))
+		if host != "" {
+			allowedHosts[host] = true
+		}
+	}
+	handler = hostGuardMiddleware(handler, allowedHosts)
+
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      120 * time.Second,

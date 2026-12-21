@@ -8,11 +8,12 @@ Commitment-Issues is a Git merge conflict analysis and resolution tool that comb
 
 ## Repository Structure
 
-- `backend/` - Go backend application using Cobra CLI and an HTTP server.
-- `frontend/` - Vite React frontend application.
-- `conflicts/` - Example conflicted files for local testing.
-- `reports/` - Generated report JSON files from repository analysis.
-- `cli/` - Minimal Go CLI module scaffold.
+- `backend/` - Go CLI & HTTP server (`cmd/`, `internal/`).
+- `frontend/` - Local companion web dashboard (React + Vite).
+- `vscode-extension/` - VS Code extension driving the local analysis server.
+- `conflicts/` - Sample conflict files and multi-language eval fixtures.
+- `scripts/` - Build helpers (`copy-embed.mjs` copies `frontend/dist` for binary embedding).
+- `.github/` - CI, multi-platform release workflow, Dependabot, and `ci-resolve` action.
 
 ## Backend
 
@@ -32,10 +33,10 @@ From `backend/`, use:
   - Compare two commits/branches (or two repositories with `--other-repo`) and report
     hypothetical merge conflicts — merge base, add/delete/rename detection, and AST
     structural collisions — without mutating the working tree.
-- `go run main.go bench [--out ../docs/metrics.md] [--json <path>] [--runs 5]`
+- `go run main.go bench [--out metrics.md] [--json <path>] [--runs 5]`
   - Run the metrics harness (JSON-vs-TOON token cost, AST cache latency, E2E analyze
-    timing, README context cost, prompt budget trimming, suggestion reuse) and write
-    a dated report; the latest numbers are committed in `docs/metrics.md`.
+    timing, README context cost, prompt budget trimming, suggestion reuse) and print
+    or export a dated report.
 - `go run main.go serve --port :8080 [path]`
   - Start the graph server and optionally scan the target path.
 
@@ -51,7 +52,7 @@ hard-coded and providers/models are never switched silently.
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `AI_PROVIDER` | `ollama`, `gemini` or `groq` | `ollama` |
-| `AI_MODEL` | Provider model name | `qwen2.5-coder:7b` (ollama), `gemini-3.5-flash`, `llama-3.3-70b-versatile` |
+| `AI_MODEL` | Provider model name | `qwen2.5-coder:7b` (ollama), `gemini-2.0-flash`, `llama-3.3-70b-versatile` |
 | `AI_BASE_URL` | Provider endpoint (OpenAI-compatible for ollama/groq) | `http://localhost:11434/v1` (ollama) |
 | `AI_API_KEY` | API key for hosted providers | — |
 | `AI_TIMEOUT` | Per-request timeout (Go duration) | `60s` |
@@ -192,8 +193,10 @@ Then open `http://localhost:8080` in a browser.
 
 ## Notes
 
-- The backend and frontend are currently separate modules; the backend expects a built frontend in `frontend/dist` for static serving.
-- The `cli/` folder is a separate Go CLI module scaffold and is not required for the main backend/server workflows.
+- Prebuilt release binaries and `SHA256SUMS` are published via GitHub Releases; `install.sh` verifies the release checksum fail-closed before installing.
+- The backend and frontend are currently separate modules; the backend expects a built frontend in `frontend/dist` for static serving, or run `make build` to embed it into the binary.
+- `ci serve` binds `127.0.0.1` by default and refuses non-loopback addresses unless `--allow-remote` is explicitly passed.
+- `ci --version` reports the version injected at build time by the Makefile.
 - Sample conflicting files in `conflicts/` can be used to test scanning and analysis.
 
 ## Contact

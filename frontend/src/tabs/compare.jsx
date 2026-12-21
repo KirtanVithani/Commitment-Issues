@@ -66,8 +66,24 @@ function Compare() {
   }, [])
 
   useEffect(() => {
-    loadRefs('.')
-    return () => refsAbortRef.current?.abort()
+    const controller = new AbortController()
+    fetchJson(`${API_BASE}/api/repository`, { signal: controller.signal })
+      .then((payload) => {
+        const activePath = typeof payload?.data?.path === 'string' ? payload.data.path.trim() : ''
+        const target = activePath || '.'
+        if (activePath) {
+          setRepo((prev) => (prev === '.' ? activePath : prev))
+        }
+        loadRefs(target)
+      })
+      .catch((err) => {
+        if (isAbort(err)) return
+        loadRefs('.')
+      })
+    return () => {
+      controller.abort()
+      refsAbortRef.current?.abort()
+    }
   }, [loadRefs])
 
   const runCompare = async (event) => {
@@ -228,7 +244,7 @@ function Compare() {
                   transition: 'all 0.15s ease',
                 }}
               >
-                {activating ? 'Updating Entire Site…' : activated ? 'Workspace Updated (Viewing Comparison)' : 'Focus Entire Site on this Comparison'}
+                {activating ? 'Analyzing Whole Workspace…' : activated ? 'Workspace Analyzed (Viewing Comparison)' : 'Analyze Whole Workspace'}
               </button>
             </div>
           </div>

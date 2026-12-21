@@ -1,9 +1,47 @@
 import * as cp from 'child_process';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { getConfig } from './config';
+
+// Comparable form of a filesystem path: absolute, forward slashes, and
+// lower-cased on Windows where paths are case-insensitive.
+function normalizePath(p: string): string {
+  const abs = path.resolve(p);
+  const posix = abs.replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+}
+
+// isPortOpen reports whether something is already listening on a TCP port.
+function isPortOpen(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: '127.0.0.1', port });
+    const done = (open: boolean) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(750);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+export interface MergeRiskSummary {
+  totalFiles: number;
+  structuralCollisions: number;
+  contentConflicts: number;
+  addAddConflicts: number;
+  deleteModifyConflicts: number;
+  renameConflicts: number;
+  binaryConflicts: number;
+  errors: number;
+  oursOnly: number;
+  theirsOnly: number;
+}
 
 export interface ResolutionResult {
   resolutionId: string;
@@ -39,6 +77,14 @@ async function parseApiError(resp: Response): Promise<ParsedApiError> {
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, '/');
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
 }
 
 export class CIServer {
@@ -80,6 +126,13 @@ export class CIServer {
     this.outputChannel.appendLine(`  Workspace: ${workspaceRoot}`);
     this.outputChannel.appendLine(`  Provider: ${cfg.provider}`);
 
+    // Another window (or a standalone `ci serve`) may already own the port.
+    // Reuse it only when it serves this workspace; never adopt a server that
+    // is analyzing a different repository, and never spawn a doomed process.
+    if (await this.attachToExisting(workspaceRoot)) {
+      return;
+    }
+
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       AI_PROVIDER: cfg.provider,
@@ -93,8 +146,13 @@ export class CIServer {
     this.process = cp.spawn(
       binaryPath,
       ['serve', '--port', `127.0.0.1:${this.port}`, workspaceRoot],
-      { env, stdio: ['ignore', 'pipe', 'pipe'] }
+      { env, cwd: workspaceRoot, stdio: ['ignore', 'pipe', 'pipe'] }
     );
+    this.process.on('error', (err) => {
+      this.ready = false;
+      this.lastExitCode = -1;
+      this.outputChannel.appendLine(`✗ Failed to start CI server: ${err.message}`);
+    });
 
     this.process.stdout?.on('data', (data: Buffer) => {
       this.outputChannel.append(data.toString());
@@ -110,6 +168,89 @@ export class CIServer {
 
     // Poll for readiness (up to 10 seconds), aborting early if process exits.
     await this.waitForReady(10000);
+  }
+
+  // attachToExisting returns true when the caller must not start a new server:
+  // either an existing server for this workspace was adopted (ready), or the
+  // port is held by something else and the user has been told to pick a port.
+  private async attachToExisting(workspaceRoot: string): Promise<boolean> {
+    const base = `http://127.0.0.1:${this.port}`;
+    let existingRepo: string | undefined;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    try {
+      const resp = await fetch(`${base}/api/repository`, { signal: controller.signal });
+      if (resp.ok) {
+        const body = await resp.json() as { data?: { path?: string } };
+        existingRepo = body?.data?.path;
+      }
+    } catch {
+      // Nothing answering HTTP on that port.
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (existingRepo !== undefined) {
+      if (existingRepo && normalizePath(existingRepo) === normalizePath(workspaceRoot)) {
+        this.ready = true;
+        this.outputChannel.appendLine(
+          `✓ Reusing the CI server already running on 127.0.0.1:${this.port} (same workspace)`
+        );
+        return true;
+      }
+      this.outputChannel.appendLine(
+        `✗ Port ${this.port} already serves a different workspace: ${existingRepo ?? 'unknown'}`
+      );
+      void vscode.window.showErrorMessage(
+        `Commitment Issues: port ${this.port} is already used by a CI server for another workspace` +
+        `${existingRepo ? ` (${existingRepo})` : ''}. Set "commitmentIssues.serverPort" to a free port for this window.`
+      );
+      return true;
+    }
+
+    if (await isPortOpen(this.port)) {
+      this.outputChannel.appendLine(`✗ Port ${this.port} is in use by another process.`);
+      void vscode.window.showErrorMessage(
+        `Commitment Issues: port ${this.port} is in use by another process. Set "commitmentIssues.serverPort" to a free port.`
+      );
+      return true;
+    }
+
+    return false;
+  }
+
+  // compareRefs asks the server for a 3-way comparison of two refs. The server
+  // performs all git and AST work; the extension only renders the summary.
+  async compareRefs(ours: string, theirs: string): Promise<MergeRiskSummary | null> {
+    if (!this.ready) {
+      vscode.window.showWarningMessage('Commitment Issues server is not ready yet. Please wait.');
+      return null;
+    }
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '.';
+    try {
+      const resp = await fetch(`http://127.0.0.1:${this.port}/api/compare`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repositoryRoot: workspaceRoot,
+          oursRef: ours,
+          theirsRef: theirs,
+          activate: false,
+        }),
+      });
+      if (!resp.ok) {
+        const err = await parseApiError(resp);
+        throw new Error(err.message ?? `Server returned ${resp.status}`);
+      }
+      const payload = await resp.json() as { data?: { summary?: MergeRiskSummary } };
+      return payload.data?.summary ?? null;
+    } catch (err) {
+      vscode.window.showErrorMessage(
+        `CI merge risk error: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return null;
+    }
   }
 
   private async waitForReady(timeoutMs: number): Promise<void> {
@@ -132,6 +273,9 @@ export class CIServer {
       await new Promise(resolve => setTimeout(resolve, 300));
     }
     this.outputChannel.appendLine('⚠ CI server did not become ready in time');
+    void vscode.window.showWarningMessage(
+      'Commitment Issues: the analysis server did not become ready. See the "Commitment Issues" output channel for details.'
+    );
   }
 
   async resolveFile(filePath: string): Promise<ResolutionResult | null> {
@@ -343,7 +487,7 @@ export class CIServer {
     if (configured) {
       if (!vscode.workspace.isTrusted) {
         this.outputChannel.appendLine('⚠ Ignoring workspace commitmentIssues.binaryPath in untrusted workspace.');
-      } else if (fs.existsSync(configured)) {
+      } else if (isExistingFile(configured)) {
         return configured;
       }
     }
@@ -359,7 +503,7 @@ export class CIServer {
           [name],
           { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
         ).trim().split('\n')[0].trim();
-        if (result && fs.existsSync(result)) {
+        if (result && isExistingFile(result)) {
           return result;
         }
       } catch {
@@ -367,7 +511,7 @@ export class CIServer {
       }
     }
     for (const candidate of localBinCandidates) {
-      if (fs.existsSync(candidate)) {
+      if (isExistingFile(candidate)) {
         return candidate;
       }
     }
