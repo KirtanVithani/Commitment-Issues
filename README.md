@@ -4,23 +4,40 @@ Commitment Issues shows a Git merge conflict as a map. Each conflicted file is d
 
 The analysis runs on your machine and needs no model. Nothing is written to a file until you press **Write to file**, and every write can be undone.
 
-## Quick start
+## Install
 
-You need Git, Go 1.26, Node 22.12 or later, and a C compiler (the parsers are C libraries).
+You need Git. On macOS and Linux, or in Git Bash on Windows:
 
 ```bash
-make build
-./commitment-issues demo ./demo     # a small project stopped mid-merge
-./commitment-issues serve ./demo    # then open http://localhost:8080
+curl -fsSL https://raw.githubusercontent.com/KirtanVithani/Commitment-Issues/main/install.sh | bash
 ```
 
-To use it on your own work, run `serve` in a repository with a merge in progress. `make install` installs the binary as `ci`, the name used below.
+This installs one program, `ci`, with the dashboard inside it. Run the same line again to update. To uninstall, delete the file at the path the installer printed.
+
+## Use it
+
+```bash
+cd your-project
+git merge some-branch     # stops with conflicts
+ci                        # opens the dashboard in your browser
+```
+
+1. Click a red knot on the map, or press `J` for the next conflict.
+2. Compare the base, ours and theirs. Keep one side, keep both, edit the text, or ask a model.
+3. Press **Write to file**. You can undo it.
+4. When a file has no conflicts left, press **Mark as resolved**.
+5. Back in the terminal, press `Ctrl+C` and finish with `git commit`.
+
+No conflict at hand? Try the sample: `ci demo ~/ci-demo && ci serve ~/ci-demo`.
+
+Everything runs on your computer, and the dashboard cannot be reached from other machines.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `ci serve [path]` | Open the conflict map in the browser |
+| `ci` | Open the dashboard for the repository you are in |
+| `ci serve [path]` | The same for another folder. `--port` sets the port, `--no-open` leaves the browser closed |
 | `ci scan [path]` | List conflicted files |
 | `ci analyze [path]` | Show the functions and classes each conflict touches |
 | `ci resolve [path]` | Draft resolutions with a model. `--auto-apply` writes those that pass the checks |
@@ -107,10 +124,16 @@ vscode-extension/            runs the server from VS Code
 
 ## Development
 
+You need Go 1.26, Node 22.12 or later, and a C compiler (the parsers are C libraries).
+
 ```bash
+make build                               # builds ./commitment-issues
+make install                             # builds and installs it as ci
 make lint
-cd backend && go run . serve ../demo     # API on :8080
+cd backend && go run . serve --port 8080 ../demo     # API for the web app
 cd frontend && npm run dev               # web app with live reload
 ```
+
+To publish a release, push a version tag such as `v1.0.0`. GitHub Actions builds every platform and attaches the files the installer downloads.
 
 The server listens on `127.0.0.1` only, unless you pass `--allow-remote`. See [SECURITY.md](SECURITY.md).

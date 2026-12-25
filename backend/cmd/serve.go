@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -15,39 +16,73 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const (
+	defaultPort = 8080
+	// portTries is how many ports are tried in turn when the user did not ask for one.
+	portTries = 20
+)
+
 var (
 	port        string
 	allowRemote bool
+	noOpen      bool
 )
 
 var serveCmd = &cobra.Command{
 	Use:   "serve [path]",
 	Short: "Open the conflict map in your browser",
-	Args:  cobra.MaximumNArgs(1),
+	Long: `Starts the dashboard on this computer and opens it in your browser.
+
+Without --port, the first free port from 8080 is used, so several repositories can be open at once.`,
+	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		addr := normalizeListenAddr(port)
-		if err := validateListenAddr(addr, allowRemote); err != nil {
-			return err
-		}
-		store, err := settings.Open()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "Warning:", err)
-		}
-		cfg := engine.DefaultConfig()
-		if err := cfg.Validate(); err != nil {
-			return err
-		}
-		run := runstate.NewRun()
-		if checks := validation.ConfigFromEnv(); len(checks.AllowList) > 0 {
-			run.SetValidationConfig(checks)
-		}
-		server := api.NewServer(api.Options{
-			Run: run, History: runstate.NewHistoryFromEnv(runstate.DefaultHistoryLimit), Settings: store, Engine: &cfg,
-		})
-		ctx := cmd.Context()
-		server.Start(ctx, engine.ResolveScanRoot(pathArg(args)))
-		return server.ListenAndServe(ctx, addr)
+		return serve(cmd.Context(), engine.ResolveScanRoot(pathArg(args)))
 	},
+}
+
+func serve(ctx context.Context, root string) error {
+	addrs := []string{normalizeListenAddr(port)}
+	if port == "" {
+		addrs = addrs[:0]
+		for i := range portTries {
+			addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", defaultPort+i))
+		}
+	}
+	if err := validateListenAddr(addrs[0], allowRemote); err != nil {
+		return err
+	}
+	store, err := settings.Open()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Warning:", err)
+	}
+	cfg := engine.DefaultConfig()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	run := runstate.NewRun()
+	if checks := validation.ConfigFromEnv(); len(checks.AllowList) > 0 {
+		run.SetValidationConfig(checks)
+	}
+	listening := false
+	server := api.NewServer(api.Options{
+		Run: run, History: runstate.NewHistoryFromEnv(runstate.DefaultHistoryLimit), Settings: store, Engine: &cfg,
+		OnListen: func(url string) {
+			listening = true
+			fmt.Printf("Dashboard for %s\n  %s\nPress Ctrl+C to stop.\n", root, url)
+			if !noOpen && isTerminal(os.Stdout) {
+				if err := openBrowser(url); err != nil {
+					fmt.Println("Open the address above in your browser.")
+				}
+			}
+		},
+	})
+	server.Start(ctx, root)
+	for _, addr := range addrs {
+		if err = server.ListenAndServe(ctx, addr); listening || err == nil {
+			return err
+		}
+	}
+	return err
 }
 
 func validateListenAddr(listenAddr string, allowRemote bool) error {
@@ -74,7 +109,7 @@ func validateListenAddr(listenAddr string, allowRemote bool) error {
 func normalizeListenAddr(raw string) string {
 	addr := strings.TrimSpace(raw)
 	if addr == "" {
-		return "127.0.0.1:8080"
+		return fmt.Sprintf("127.0.0.1:%d", defaultPort)
 	}
 	if strings.HasPrefix(addr, ":") {
 		return "127.0.0.1" + addr
@@ -88,7 +123,8 @@ func normalizeListenAddr(raw string) string {
 }
 
 func init() {
-	serveCmd.Flags().StringVarP(&port, "port", "p", ":8080", "Address or port to listen on")
+	serveCmd.Flags().StringVarP(&port, "port", "p", "", "Address or port to listen on (default: first free port from 8080)")
+	serveCmd.Flags().BoolVar(&noOpen, "no-open", false, "Do not open the browser")
 	serveCmd.Flags().BoolVar(&allowRemote, "allow-remote", false, "Allow binding a non-loopback network interface")
 	rootCmd.AddCommand(serveCmd)
 }

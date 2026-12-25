@@ -11,13 +11,13 @@
   "keywords": ["git", "merge", "conflict", "AI", "AST", "semantic"],
   "icon": "resources/icon.png",
   "license": "MIT",
-  "homepage": "https://github.com/devlup-labs/Commitment-Issues#readme",
+  "homepage": "https://github.com/KirtanVithani/Commitment-Issues#readme",
   "bugs": {
-    "url": "https://github.com/devlup-labs/Commitment-Issues/issues"
+    "url": "https://github.com/KirtanVithani/Commitment-Issues/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/devlup-labs/Commitment-Issues"
+    "url": "https://github.com/KirtanVithani/Commitment-Issues"
   },
   "activationEvents": [
     "workspaceContains:**/.git",

@@ -99,7 +99,7 @@ export class CIServer {
     const binaryPath = this.findBinary();
     if (!binaryPath) {
       this.outputChannel.appendLine('⚠ commitment-issues binary not found in PATH or settings.');
-      this.outputChannel.appendLine('  Install: curl -fsSL https://raw.githubusercontent.com/devlup-labs/Commitment-Issues/main/install.sh | bash');
+      this.outputChannel.appendLine('  Install: curl -fsSL https://raw.githubusercontent.com/KirtanVithani/Commitment-Issues/main/install.sh | bash');
       vscode.window.showWarningMessage(
         'Commitment Issues: binary not found. Install from GitHub or set commitmentIssues.binaryPath.',
         'Open Settings'

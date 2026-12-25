@@ -30,7 +30,7 @@ runs:
       shell: bash
       run: |
         if ! command -v ci &> /dev/null; then
-          curl -fsSL https://raw.githubusercontent.com/devlup-labs/Commitment-Issues/main/install.sh | bash
+          curl -fsSL https://raw.githubusercontent.com/KirtanVithani/Commitment-Issues/main/install.sh | bash
         fi
 
     - name: Resolve conflicts

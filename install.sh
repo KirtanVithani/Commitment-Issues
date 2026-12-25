@@ -1,87 +1,78 @@
 #!/usr/bin/env bash
-set -e
+# Installs the `ci` command. Settings: CI_VERSION=v1.2.0, CI_INSTALL_DIR=/some/folder
+set -euo pipefail
 
-REPO="https://github.com/devlup-labs/Commitment-Issues"
-BINARY="commitment-issues"
+REPO="https://github.com/KirtanVithani/Commitment-Issues"
+VERSION="${CI_VERSION:-latest}"
+if [ "$VERSION" = "latest" ]; then
+  BASE="$REPO/releases/latest/download"
+else
+  BASE="$REPO/releases/download/$VERSION"
+fi
+BASE="${CI_DOWNLOAD_URL:-$BASE}"
+
+fail() { echo "✗ $*" >&2; exit 1; }
 
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+EXT=""
 case "$OS" in
-  mingw*|msys*|cygwin*) OS="windows" ;;
+  darwin|linux) ;;
+  mingw*|msys*|cygwin*) OS="windows"; EXT=".exe" ;;
+  *) fail "Unsupported system: $OS" ;;
 esac
-ARCH=$(uname -m)
-case "$ARCH" in
+case "$(uname -m)" in
   x86_64|amd64)  ARCH="amd64" ;;
   arm64|aarch64) ARCH="arm64" ;;
-  *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+  *) fail "Unsupported processor: $(uname -m)" ;;
 esac
+ASSET="commitment-issues-${OS}-${ARCH}${EXT}"
 
-ASSET="${BINARY}-${OS}-${ARCH}"
-[ "$OS" = "windows" ] && ASSET="${ASSET}.exe"
-URL="$REPO/releases/latest/download/$ASSET"
+command -v git >/dev/null 2>&1 || echo "! Git is not installed. You need it to use ci."
 
-INSTALL_DIR="/usr/local/bin"
-if [ ! -w "$INSTALL_DIR" ]; then
+on_path() { case ":$PATH:" in *":$1:"*) return 0 ;; *) return 1 ;; esac; }
+
+# Prefer a folder the terminal already searches, so that `ci` works straight away.
+INSTALL_DIR="${CI_INSTALL_DIR:-}"
+if [ -z "$INSTALL_DIR" ]; then
   INSTALL_DIR="$HOME/.local/bin"
-  mkdir -p "$INSTALL_DIR"
+  if ! on_path "$INSTALL_DIR"; then
+    for dir in /usr/local/bin /opt/homebrew/bin; do
+      if [ -w "$dir" ] && on_path "$dir"; then INSTALL_DIR="$dir"; break; fi
+    done
+  fi
 fi
+mkdir -p "$INSTALL_DIR"
 
-DEST_NAME="ci"
-SOURCE_BIN="./commitment-issues"
-if [ "$OS" = "windows" ]; then
-  DEST_NAME="ci.exe"
-  SOURCE_BIN="./commitment-issues.exe"
-fi
-
-echo "Installing $BINARY ($OS/$ARCH)..."
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
-TMP_BIN="$TMP_DIR/$ASSET"
 
-# Verify the published SHA-256 checksum fail-closed before installing.
-verify_checksum() {
-  local file="$1" asset="$2" want got
-  if ! curl -fsSL "$REPO/releases/latest/download/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" || [ ! -s "$TMP_DIR/SHA256SUMS" ]; then
-    echo "✗ Failed to download release SHA256SUMS; aborting installation."
-    exit 1
-  fi
+echo "Downloading $ASSET ($VERSION)..."
+curl -fsSL "$BASE/$ASSET" -o "$TMP_DIR/$ASSET" || fail "Could not download $BASE/$ASSET. Check your connection, and that $REPO/releases has a build for your system."
+curl -fsSL "$BASE/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" || fail "Could not download the checksums, so nothing was installed."
 
-  want=$(awk -v asset="$asset" '{f=$NF; sub(/^\*/, "", f); if (f == asset) {print $1; exit}}' "$TMP_DIR/SHA256SUMS")
-  if [ -z "$want" ]; then
-    echo "✗ $asset is not listed in SHA256SUMS; aborting installation."
-    exit 1
-  fi
-
-  if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$file" | awk '{print $1}')
-  elif command -v shasum >/dev/null 2>&1; then
-    got=$(shasum -a 256 "$file" | awk '{print $1}')
-  else
-    echo "✗ Neither sha256sum nor shasum found; cannot verify release checksum."
-    exit 1
-  fi
-
-  if [ "$got" != "$want" ]; then
-    echo "✗ Checksum mismatch for $asset"
-    echo "  expected: $want"
-    echo "  actual:   $got"
-    exit 1
-  fi
-  echo "✓ Checksum verified"
-}
-
-if curl -fsSL "$URL" -o "$TMP_BIN" 2>/dev/null && [ -s "$TMP_BIN" ]; then
-  verify_checksum "$TMP_BIN" "$ASSET"
-  chmod +x "$TMP_BIN"
-  mv "$TMP_BIN" "$INSTALL_DIR/$DEST_NAME"
-  echo "✓ Installed to $INSTALL_DIR/$DEST_NAME"
-  echo "Run 'ci mergetool --install' to configure git mergetool integration."
+want=$(awk -v asset="$ASSET" '{f=$NF; sub(/^\*/, "", f); if (f == asset) {print $1; exit}}' "$TMP_DIR/SHA256SUMS")
+if command -v sha256sum >/dev/null 2>&1; then
+  got=$(sha256sum "$TMP_DIR/$ASSET" | awk '{print $1}')
 else
-  echo "Release asset not found or download failed. Building from source via 'make build'..."
-  if [ ! -f Makefile ]; then
-    echo "✗ Release download failed and no source checkout (Makefile) is present."
-    exit 1
-  fi
-  make build
-  cp "$SOURCE_BIN" "$INSTALL_DIR/$DEST_NAME"
-  echo "✓ Built and installed to $INSTALL_DIR/$DEST_NAME"
+  got=$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')
 fi
+if [ -z "$want" ] || [ "$got" != "$want" ]; then
+  fail "The download does not match its published checksum, so nothing was installed."
+fi
+
+chmod 755 "$TMP_DIR/$ASSET"
+mv -f "$TMP_DIR/$ASSET" "$INSTALL_DIR/ci$EXT"
+echo "✓ Installed $("$INSTALL_DIR/ci$EXT" --version) to $INSTALL_DIR/ci$EXT"
+
+if ! on_path "$INSTALL_DIR"; then
+  case "${SHELL:-}" in
+    */zsh) RC="~/.zshrc" ;;
+    *) RC="~/.bashrc" ;;
+  esac
+  echo
+  echo "One more step. Run this so your terminal can find ci:"
+  echo "  echo 'export PATH=\"$INSTALL_DIR:\$PATH\"' >> $RC && source $RC"
+fi
+echo
+echo "Go to a project with a merge conflict and run: ci"
+echo "Or try the sample: ci demo ~/ci-demo && ci serve ~/ci-demo"

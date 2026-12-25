@@ -38,6 +38,8 @@ type Options struct {
 	History  *runstate.History
 	Settings *settings.Store
 	Engine   *engine.Config
+	// OnListen is called with the address of the web app once it accepts connections.
+	OnListen func(url string)
 }
 
 // Server owns the state of one running workspace.
@@ -47,6 +49,7 @@ type Server struct {
 	settings *settings.Store
 	engine   engine.Config
 	events   *hub
+	onListen func(url string)
 
 	mapMu       sync.Mutex
 	mapRevision int64
@@ -65,7 +68,7 @@ type Server struct {
 // NewServer builds a Server.
 func NewServer(opts Options) *Server {
 	s := &Server{
-		run: opts.Run, history: opts.History, settings: opts.Settings,
+		run: opts.Run, history: opts.History, settings: opts.Settings, onListen: opts.OnListen,
 		events: newHub(), done: make(map[string]mergemap.File), mapRevision: -1,
 	}
 	if s.run == nil {
@@ -147,7 +150,9 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("listening on http://%s\n", listener.Addr())
+	if s.onListen != nil {
+		s.onListen("http://" + listener.Addr().String())
+	}
 	failed := make(chan error, 1)
 	go func() { failed <- srv.Serve(listener) }()
 

@@ -9,7 +9,7 @@ Use a local model (Ollama, LM Studio, llama.cpp, vLLM) and nothing leaves your m
 Install the `commitment-issues` binary first:
 ```bash
 # macOS/Linux
-curl -fsSL https://raw.githubusercontent.com/devlup-labs/Commitment-Issues/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/KirtanVithani/Commitment-Issues/main/install.sh | bash
 
 # Or build from source
 make build

@@ -13,6 +13,7 @@ jobs:
   build:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional || false }}
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +42,7 @@ jobs:
             goos: windows
             goarch: arm64
             asset: commitment-issues-windows-arm64.exe
+            optional: true
 
     steps:
       - uses: actions/checkout@v4
@@ -72,10 +74,29 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           BUILD_VERSION: ${{ github.ref_name }}
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
         run: |
           mkdir -p dist
           cd backend
-          go build -ldflags "-X main.version=${BUILD_VERSION} -s -w" -tags embedfrontend -o "../dist/${{ matrix.asset }}" ./main.go
+          ldflags="-X main.version=${BUILD_VERSION} -s -w"
+          tags="embedfrontend"
+          # A static binary runs on any Linux distribution, whatever its C library.
+          if [ "$GOOS" = "linux" ]; then
+            ldflags="$ldflags -linkmode external -extldflags -static"
+            tags="$tags,netgo,osusergo"
+          fi
+          go build -ldflags "$ldflags" -tags "$tags" -o "../dist/${{ matrix.asset }}" ./main.go
+
+      - name: Check that the binary runs
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          "./dist/$ASSET" --version
+          "./dist/$ASSET" demo "$RUNNER_TEMP/demo"
+          "./dist/$ASSET" analyze "$RUNNER_TEMP/demo"
 
       - name: Upload release asset
         uses: actions/upload-artifact@v4

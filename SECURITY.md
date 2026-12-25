@@ -8,7 +8,7 @@ Security fixes are applied to the active `main` branch and latest release builds
 
 Please **do not** open a public GitHub issue for security vulnerabilities (such as path traversal, arbitrary file writes, command injection, or credential leakage).
 
-Instead, report vulnerabilities privately through GitHub Security Advisories on `devlup-labs/Commitment-Issues` or by contacting the repository maintainers directly. Include:
+Instead, report vulnerabilities privately through GitHub Security Advisories on `KirtanVithani/Commitment-Issues` or by contacting the repository maintainers directly. Include:
 
 - A description of the issue and affected component (`backend`, `frontend`, `vscode-extension`, or CI action)
 - Steps to reproduce or a minimal proof of concept
