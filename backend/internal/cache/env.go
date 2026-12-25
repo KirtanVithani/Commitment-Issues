@@ -7,26 +7,15 @@ import (
 	"strings"
 )
 
-// Cache configuration environment variables. Configuration precedence is:
-//
-//	explicit Config fields > environment variables > defaults.
 const (
-	// EnvDiskEnabled toggles the persistent on-disk cache ("true"/"1"/"yes").
-	EnvDiskEnabled = "CACHE_DISK_ENABLED"
-	// EnvDiskDir is the directory used for persistent cache files.
-	EnvDiskDir = "CACHE_DIR"
-	// EnvMaxDiskBytes caps total on-disk cache size in bytes.
-	EnvMaxDiskBytes = "CACHE_MAX_DISK_BYTES"
-	// EnvMaxEntries caps the number of in-memory LRU entries.
-	EnvMaxEntries = "CACHE_MAX_ENTRIES"
-	// EnvMaxMemoryBytes caps in-memory cache size in bytes.
+	EnvDiskEnabled    = "CACHE_DISK_ENABLED"
+	EnvDiskDir        = "CACHE_DIR"
+	EnvMaxDiskBytes   = "CACHE_MAX_DISK_BYTES"
+	EnvMaxEntries     = "CACHE_MAX_ENTRIES"
 	EnvMaxMemoryBytes = "CACHE_MAX_MEMORY_BYTES"
 )
 
-// ConfigFromEnv builds a cache Config from environment variables over the safe
-// defaults. Enabling the disk cache without an explicit directory falls back to
-// a deterministic per-user cache directory so the feature never writes to an
-// unexpected location.
+// ConfigFromEnv builds a cache Config from environment variables over the safe defaults.
 func ConfigFromEnv() Config {
 	cfg := DefaultConfig()
 
@@ -60,8 +49,8 @@ func ConfigFromEnv() Config {
 	return cfg
 }
 
-// NewFromEnv creates a cache from ConfigFromEnv, falling back to an in-memory
-// default when the environment specifies an unusable disk directory.
+// NewFromEnv creates a cache from ConfigFromEnv, falling back to an in-memory default when the environment
+// specifies an unusable disk directory.
 func NewFromEnv() (*ASTCache, error) {
 	return New(ConfigFromEnv())
 }

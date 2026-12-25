@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -31,28 +32,22 @@ const (
 	StatusRenameConflict      FileStatus = "rename_conflict"
 	StatusBinaryConflict      FileStatus = "binary_conflict"
 	StatusUnsupported         FileStatus = "unsupported_language"
-	// StatusError marks a file whose analysis failed (git read failure or
-	// parse failure). It is never a silent "clean" result.
-	StatusError FileStatus = "analysis_error"
+	StatusError               FileStatus = "analysis_error"
 )
 
 // Options configures a commit or repository comparison.
 type Options struct {
-	Repo1     string `json:"repo1"`
-	Repo2     string `json:"repo2,omitempty"`
-	BaseRef   string `json:"baseRef,omitempty"`
-	OursRef   string `json:"oursRef"`
-	TheirsRef string `json:"theirsRef"`
-	// Cache is the AST cache used for incremental parsing. When nil, a
-	// per-comparison in-memory cache is created; cache state is never shared
-	// across comparisons unless the caller explicitly injects one.
-	Cache cache.Cache `json:"-"`
+	Repo1     string      `json:"repo1"`
+	Repo2     string      `json:"repo2,omitempty"`
+	BaseRef   string      `json:"baseRef,omitempty"`
+	OursRef   string      `json:"oursRef"`
+	TheirsRef string      `json:"theirsRef"`
+	Cache     cache.Cache `json:"-"`
 }
 
 // FileComparison details the 3-way status and semantic diff for one file.
 type FileComparison struct {
 	Path           string                    `json:"path"`
-	// OldPath is the base-side path when the file was renamed on a side.
 	OldPath        string                    `json:"oldPath,omitempty"`
 	Status         FileStatus                `json:"status"`
 	Explanation    string                    `json:"explanation"`
@@ -94,8 +89,6 @@ type Summary struct {
 	Errors                int `json:"errors"`
 }
 
-// fileVersions maps one logical file to its concrete path on each side.
-// Paths differ across sides when a rename happened between base and a branch.
 type fileVersions struct {
 	displayPath     string
 	basePath        string
@@ -103,13 +96,11 @@ type fileVersions struct {
 	theirsPath      string
 	renamedOnOurs   bool
 	renamedOnTheirs bool
-	// divergentRename is set when both sides renamed the same base file to
-	// different targets (a rename/rename conflict).
 	divergentRename bool
 }
 
-// CompareCommits executes hypothetical conflict analysis across commits or repositories
-// without modifying any working-tree files.
+// CompareCommits executes hypothetical conflict analysis across commits or repositories without modifying
+// any working-tree files.
 func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 	if opts.Repo1 == "" {
 		return nil, fmt.Errorf("repo1 is required")
@@ -122,7 +113,6 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 
 	astCache := opts.Cache
 	if astCache == nil {
-		// Honour CACHE_* environment configuration; fall back to memory.
 		if envCache, err := cache.NewFromEnv(); err == nil {
 			astCache = envCache
 		} else {
@@ -130,7 +120,6 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	// 1. Resolve commit SHAs
 	oursSha, err := git.ResolveRef(ctx, repo1, opts.OursRef)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve ours ref %q: %w", opts.OursRef, err)
@@ -141,7 +130,6 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("failed to resolve theirs ref %q: %w", opts.TheirsRef, err)
 	}
 
-	// 2. Resolve merge base
 	var baseSha string
 	mergeBaseResolved := false
 	unrelated := false
@@ -176,7 +164,6 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	// 3. Enumerate all changed files across commits
 	fileSet := make(map[string]struct{})
 
 	var renamesOurs, renamesTheirs []git.RenameInfo
@@ -205,7 +192,6 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 			return nil, fmt.Errorf("failed to detect renames base..theirs: %w", diffErr)
 		}
 	} else {
-		// Unrelated or missing base: compare entire file trees
 		oursFiles, err := git.ListCommitFiles(ctx, repo1, oursSha)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list files for ours commit: %w", err)
@@ -223,7 +209,6 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	// Deterministic alphabetical ordering
 	var allFiles []string
 	for f := range fileSet {
 		allFiles = append(allFiles, f)
@@ -243,7 +228,11 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 		Files:                 make([]FileComparison, 0, len(logicalFiles)),
 	}
 
-	// 4. Analyze each file without touching the working tree — parallel bounded pool.
+	trees, err := loadTrees(ctx, repo1, repo2, baseSha, oursSha, theirsSha, logicalFiles)
+	if err != nil {
+		return nil, err
+	}
+
 	workerCount := runtime.NumCPU() * 2
 	if workerCount > 16 {
 		workerCount = 16
@@ -260,14 +249,13 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 		go func(idx int, fv fileVersions) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[idx] = compareFile(ctx, astCache, repo1, repo2, baseSha, oursSha, theirsSha, fv, mergeBaseResolved)
+			results[idx] = compareFile(ctx, astCache, repo1, repo2, trees, fv)
 		}(i, fv)
 	}
 	wg.Wait()
 
 	result.Files = results
 
-	// Accumulate summary counters after all goroutines finish.
 	for _, comp := range result.Files {
 		switch comp.Status {
 		case StatusOursOnly:
@@ -299,9 +287,6 @@ func CompareCommits(ctx context.Context, opts Options) (*Result, error) {
 	return result, nil
 }
 
-// buildLogicalFiles merges raw changed paths with rename information so that
-// a renamed file is analyzed as ONE logical file whose path may differ across
-// base/ours/theirs — never misreported as an unrelated delete+add pair.
 func buildLogicalFiles(allFiles []string, renamesOurs, renamesTheirs []git.RenameInfo) []fileVersions {
 	oursMap := make(map[string]string, len(renamesOurs))
 	for _, r := range renamesOurs {
@@ -367,8 +352,6 @@ func buildLogicalFiles(allFiles []string, renamesOurs, renamesTheirs []git.Renam
 	return entries
 }
 
-// fileError builds an explicit analysis_error entry. Comparison consumers can
-// distinguish failed analysis from a genuine "clean merge" result.
 func fileError(fv fileVersions, format string, args ...interface{}) FileComparison {
 	return FileComparison{
 		Path:           fv.displayPath,
@@ -378,7 +361,7 @@ func fileError(fv fileVersions, format string, args ...interface{}) FileComparis
 	}
 }
 
-func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSha, oursSha, theirsSha string, fv fileVersions, hasBase bool) FileComparison {
+func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2 string, trees *treeSet, fv fileVersions) FileComparison {
 	comp := FileComparison{
 		Path:        fv.displayPath,
 		IsSupported: parser.IsSupportedLanguage(fv.displayPath),
@@ -387,9 +370,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		comp.OldPath = fv.basePath
 	}
 
-	// Rename/rename divergence: both sides renamed the same base file to
-	// different targets. This is a conflict by definition; content AST
-	// analysis across different paths would be misleading.
 	if fv.divergentRename {
 		comp.Status = StatusRenameConflict
 		comp.Explanation = fmt.Sprintf("File %s renamed to %s on ours but to %s on theirs", fv.basePath, fv.oursPath, fv.theirsPath)
@@ -397,24 +377,7 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		return comp
 	}
 
-	// Get blob hashes (fast check for equality or existence). Absence is
-	// expected (add/delete); unexpected git failures become analysis errors.
-	oursHash, errOurs := git.FileHashAtCommit(ctx, repo1, oursSha, fv.oursPath)
-	if errOurs != nil && !errors.Is(errOurs, git.ErrFileNotInTree) {
-		return fileError(fv, "failed to read ours blob for %s: %v", fv.oursPath, errOurs)
-	}
-	theirsHash, errTheirs := git.FileHashAtCommit(ctx, repo2, theirsSha, fv.theirsPath)
-	if errTheirs != nil && !errors.Is(errTheirs, git.ErrFileNotInTree) {
-		return fileError(fv, "failed to read theirs blob for %s: %v", fv.theirsPath, errTheirs)
-	}
-	var baseHash string
-	if hasBase && baseSha != "" {
-		var errBase error
-		baseHash, errBase = git.FileHashAtCommit(ctx, repo1, baseSha, fv.basePath)
-		if errBase != nil && !errors.Is(errBase, git.ErrFileNotInTree) {
-			return fileError(fv, "failed to read base blob for %s: %v", fv.basePath, errBase)
-		}
-	}
+	oursHash, theirsHash, baseHash := trees.ours[fv.oursPath], trees.theirs[fv.theirsPath], trees.base[fv.basePath]
 
 	comp.OursHash = oursHash
 	comp.TheirsHash = theirsHash
@@ -433,7 +396,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		renameNote = fmt.Sprintf(" (theirs renamed %s to %s)", fv.basePath, fv.theirsPath)
 	}
 
-	// 1. Unchanged on one or both sides relative to Base
 	if inBase && inOurs && inTheirs {
 		if oursHash == theirsHash {
 			comp.Status = StatusIdentical
@@ -455,7 +417,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		}
 	}
 
-	// 2. Add / Add (added on both sides without common base)
 	if !inBase && inOurs && inTheirs {
 		if oursHash == theirsHash {
 			comp.Status = StatusIdentical
@@ -468,8 +429,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		comp.Recommendation = "Resolve addition conflict: decide unified file content"
 	}
 
-	// 3. Rename / Delete conflicts (checked before delete/modify: a rename on
-	// one side plus a delete on the other is not a plain delete/modify).
 	if inBase && inOurs && !inTheirs && fv.renamedOnOurs {
 		comp.Status = StatusRenameConflict
 		comp.Explanation = fmt.Sprintf("File renamed to %s on ours, but deleted on theirs", fv.oursPath)
@@ -483,7 +442,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		return comp
 	}
 
-	// 4. Delete / Modify conflicts
 	if inBase && !inOurs && inTheirs {
 		if theirsHash == baseHash {
 			comp.Status = StatusOursOnly
@@ -509,7 +467,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		return comp
 	}
 
-	// 5. Single-sided additions / deletions
 	if !inBase && inOurs && !inTheirs {
 		comp.Status = StatusOursOnly
 		comp.Explanation = "File added only on ours branch"
@@ -523,26 +480,19 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		return comp
 	}
 
-	// 6. Read file contents from git commit objects (read-only)
-	var oursBytes, theirsBytes, baseBytes []byte
-	var err error
-	if inOurs {
-		if oursBytes, err = git.ShowFileAtCommit(ctx, repo1, oursSha, fv.oursPath); err != nil {
-			return fileError(fv, "failed to read ours content for %s: %v", fv.oursPath, err)
+	var versions [3][]byte
+	for i, hash := range [...]string{oursHash, theirsHash, baseHash} {
+		if hash == "" {
+			continue
 		}
-	}
-	if inTheirs {
-		if theirsBytes, err = git.ShowFileAtCommit(ctx, repo2, theirsSha, fv.theirsPath); err != nil {
-			return fileError(fv, "failed to read theirs content for %s: %v", fv.theirsPath, err)
+		blob, ok := trees.blobs[hash]
+		if !ok {
+			return fileError(fv, "git object %s of %s could not be read", hash, fv.displayPath)
 		}
+		versions[i] = blob
 	}
-	if inBase {
-		if baseBytes, err = git.ShowFileAtCommit(ctx, repo1, baseSha, fv.basePath); err != nil {
-			return fileError(fv, "failed to read base content for %s: %v", fv.basePath, err)
-		}
-	}
+	oursBytes, theirsBytes, baseBytes := versions[0], versions[1], versions[2]
 
-	// Check binary content
 	if fileutil.IsBinaryContent(oursBytes) || fileutil.IsBinaryContent(theirsBytes) || fileutil.IsBinaryContent(baseBytes) {
 		comp.IsBinary = true
 		comp.Status = StatusBinaryConflict
@@ -551,7 +501,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		return comp
 	}
 
-	// Check unsupported language
 	if !comp.IsSupported {
 		comp.Status = StatusUnsupported
 		comp.Explanation = fmt.Sprintf("Unsupported language (%s); parsed with text fallback", filepath.Ext(fv.displayPath))
@@ -559,7 +508,6 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 		return comp
 	}
 
-	// 7. AST & Semantic smart diff analysis
 	baseCtx, _, parseErr := astCache.GetOrParse(ctx, repo1, fv.basePath, baseBytes)
 	if parseErr != nil && !errors.Is(parseErr, parser.ErrFileTooLarge) && !errors.Is(parseErr, parser.ErrBinaryFile) {
 		return fileError(fv, "failed to parse base version of %s: %v", fv.basePath, parseErr)
@@ -593,4 +541,49 @@ func compareFile(ctx context.Context, astCache cache.Cache, repo1, repo2, baseSh
 	}
 
 	return comp
+}
+
+type treeSet struct {
+	base, ours, theirs map[string]string
+	blobs              map[string][]byte
+}
+
+func loadTrees(ctx context.Context, repo1, repo2, baseSha, oursSha, theirsSha string, files []fileVersions) (*treeSet, error) {
+	t := &treeSet{}
+	var (
+		wg   sync.WaitGroup
+		errs [3]error
+	)
+	wg.Go(func() { t.ours, errs[0] = git.TreeEntries(ctx, repo1, oursSha) })
+	wg.Go(func() { t.theirs, errs[1] = git.TreeEntries(ctx, repo2, theirsSha) })
+	if baseSha != "" {
+		wg.Go(func() { t.base, errs[2] = git.TreeEntries(ctx, repo1, baseSha) })
+	}
+	wg.Wait()
+	if err := errors.Join(errs[:]...); err != nil {
+		return nil, fmt.Errorf("failed to read commit trees: %w", err)
+	}
+
+	var inFirst, inSecond []string
+	for _, f := range files {
+		ours, theirs, base := t.ours[f.oursPath], t.theirs[f.theirsPath], t.base[f.basePath]
+		if ours == "" || theirs == "" || ours == theirs || ours == base || theirs == base {
+			continue
+		}
+		inFirst = append(inFirst, ours)
+		inSecond = append(inSecond, theirs)
+		if base != "" {
+			inFirst = append(inFirst, base)
+		}
+	}
+	var err error
+	if t.blobs, err = git.ReadBlobs(ctx, repo1, inFirst); err != nil {
+		return nil, err
+	}
+	second, err := git.ReadBlobs(ctx, repo2, inSecond)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(t.blobs, second)
+	return t, nil
 }

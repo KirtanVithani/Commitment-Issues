@@ -1,580 +1,574 @@
 package parser
 
 import (
+	"cmp"
+	"fmt"
+	"math"
+	"slices"
 	"strings"
+	"sync"
 
 	sitter "github.com/smacker/go-tree-sitter"
 )
 
-// extractLanguageData is the comprehensive extractor covering Tier 1, Tier 2,
-// and Tier 3 languages. It inspects grammar nodes according to the language rules
-// and extracts functions, methods, constructors, classes, structs, interfaces,
-// variables, imports, calls, qualified scopes, signatures, and line ranges.
-func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTContext, scope, currentFunction, lang string) {
-	if node == nil {
+// nodeRole tells the extractor what to do with a grammar node.
+type nodeRole uint8
+
+const (
+	roleNone nodeRole = iota
+	roleFunction
+	roleMethod
+	roleSingletonMethod
+	roleConstructor
+	roleClass
+	roleInterface
+	roleStruct
+	roleClassSpecifier
+	roleEnum
+	roleTrait
+	roleGoType
+	roleRustImpl
+	roleRubyModule
+	roleNamespace
+	roleAssignment
+	roleJSDeclaration
+	roleGoVar
+	roleGoShortVar
+	roleRustBinding
+	roleField
+	roleImport
+	roleElement
+	roleCall
+)
+
+var roleByType = map[string]nodeRole{
+	"function_declaration": roleFunction, "function_definition": roleFunction, "function_item": roleFunction,
+	"method_declaration": roleMethod, "method_definition": roleMethod, "method": roleMethod,
+	"singleton_method":        roleSingletonMethod,
+	"constructor_declaration": roleConstructor,
+	"class_definition":        roleClass, "class_declaration": roleClass, "class": roleClass,
+	"interface_declaration": roleInterface,
+	"struct_declaration":    roleStruct, "struct_item": roleStruct, "struct_specifier": roleStruct,
+	"class_specifier":  roleClassSpecifier,
+	"enum_declaration": roleEnum, "enum_item": roleEnum,
+	"trait_declaration": roleTrait, "trait_item": roleTrait,
+	"type_declaration":      roleGoType,
+	"impl_item":             roleRustImpl,
+	"module":                roleRubyModule,
+	"namespace_declaration": roleNamespace,
+	"assignment":            roleAssignment,
+	"lexical_declaration":   roleJSDeclaration, "variable_declaration": roleJSDeclaration,
+	"var_declaration": roleGoVar, "const_declaration": roleGoVar,
+	"short_var_declaration": roleGoShortVar,
+	"let_declaration":       roleRustBinding, "const_item": roleRustBinding, "static_item": roleRustBinding,
+	"field_declaration": roleField, "local_variable_declaration": roleField,
+	"import_statement": roleImport, "import_from_statement": roleImport, "import_declaration": roleImport,
+	"preproc_include": roleImport, "using_directive": roleImport, "use_declaration": roleImport,
+	"namespace_use_declaration": roleImport,
+	"element":                   roleElement,
+	"call_expression":           roleCall, "call": roleCall, "method_invocation": roleCall,
+	"invocation_expression": roleCall, "function_call_expression": roleCall,
+}
+
+// grammar finds declarations and calls with one tree-sitter query, so the walk happens in C
+// and only the nodes that matter cross into Go.
+type grammar struct {
+	query *sitter.Query
+	roles []nodeRole
+}
+
+var grammars sync.Map
+
+// grammarFor builds each grammar once, even when several files of a language are parsed at the same time.
+func grammarFor(name string, lang *sitter.Language) (*grammar, error) {
+	build, ok := grammars.Load(name)
+	if !ok {
+		build, _ = grammars.LoadOrStore(name, sync.OnceValues(func() (*grammar, error) { return newGrammar(name, lang) }))
+	}
+	return build.(func() (*grammar, error))()
+}
+
+func newGrammar(name string, lang *sitter.Language) (*grammar, error) {
+	g := &grammar{roles: make([]nodeRole, lang.SymbolCount())}
+	var pattern strings.Builder
+	seen := make(map[string]bool)
+	for i := range g.roles {
+		symbol := sitter.Symbol(i)
+		if lang.SymbolType(symbol) != sitter.SymbolTypeRegular {
+			continue
+		}
+		nodeType := lang.SymbolName(symbol)
+		role := roleByType[nodeType]
+		if role == roleNone || role == roleRubyModule && name != "ruby" || role == roleElement && name != "html" {
+			continue
+		}
+		g.roles[i] = role
+		if !seen[nodeType] {
+			seen[nodeType] = true
+			pattern.WriteString("(" + nodeType + ") @n\n")
+		}
+	}
+	if pattern.Len() > 0 {
+		query, err := sitter.NewQuery([]byte(pattern.String()), lang)
+		if err != nil {
+			return nil, fmt.Errorf("build %s symbol query: %w", name, err)
+		}
+		g.query = query
+	}
+	return g, nil
+}
+
+const noFunction = -1
+
+type extractor struct {
+	source string
+	lang   string
+	out    *ASTContext
+	calls  []map[string]struct{}
+	frames []frame
+	// quietUntil marks the end of a plain variable's value: calls inside it count, declarations do not.
+	quietUntil uint32
+}
+
+// frame is the scope and enclosing function that apply until a byte offset.
+type frame struct {
+	start, end uint32
+	scope      string
+	function   int
+}
+
+type hit struct {
+	node       *sitter.Node
+	role       nodeRole
+	start, end uint32
+}
+
+func (e *extractor) text(n *sitter.Node) string {
+	return e.source[n.StartByte():n.EndByte()]
+}
+
+func (e *extractor) run(root *sitter.Node, g *grammar) {
+	if g.query == nil {
 		return
 	}
+	cursor := sitter.NewQueryCursor()
+	defer cursor.Close()
+	cursor.Exec(g.query, root)
+	var hits []hit
+	for {
+		match, ok := cursor.NextMatch()
+		if !ok {
+			break
+		}
+		for _, capture := range match.Captures {
+			node := capture.Node
+			if symbol := int(node.Symbol()); symbol < len(g.roles) && g.roles[symbol] != roleNone {
+				hits = append(hits, hit{node, g.roles[symbol], node.StartByte(), node.EndByte()})
+			}
+		}
+	}
+	slices.SortStableFunc(hits, func(a, b hit) int {
+		if a.start != b.start {
+			return cmp.Compare(a.start, b.start)
+		}
+		return cmp.Compare(b.end, a.end)
+	})
 
-	nextFunction := currentFunction
-	nextScope := scope
-	nodeType := node.Type()
+	e.frames = append(e.frames, frame{end: math.MaxUint32, function: noFunction})
+	for _, h := range hits {
+		for len(e.frames) > 1 && e.frames[len(e.frames)-1].end <= h.start {
+			e.frames = e.frames[:len(e.frames)-1]
+		}
+		current := e.currentFrame(h.start)
+		if h.start < e.quietUntil && h.role != roleCall {
+			continue
+		}
+		if h.role == roleJSDeclaration {
+			e.jsDeclaration(h.node, current.scope)
+			continue
+		}
+		scope, function := e.visit(h.node, h.role, current.scope, current.function)
+		if scope != current.scope || function != current.function {
+			e.frames = append(e.frames, frame{h.start, h.end, scope, function})
+		}
+	}
+}
 
-	startLine := int(node.StartPoint().Row) + 1
-	endLine := int(node.EndPoint().Row) + 1
+// currentFrame skips frames that begin later: one statement can declare several functions.
+func (e *extractor) currentFrame(offset uint32) frame {
+	for i := len(e.frames) - 1; i > 0; i-- {
+		if e.frames[i].start <= offset && offset < e.frames[i].end {
+			return e.frames[i]
+		}
+	}
+	return e.frames[0]
+}
 
-	switch nodeType {
+func (e *extractor) addFunction(node *sitter.Node, name, kind, scope string, withSignature bool) int {
+	el := CodeElement{
+		Name: name, Kind: kind, Scope: scope,
+		Line: startLine(node), EndLine: endLine(node), Content: e.text(node),
+	}
+	if withSignature {
+		el.Signature = e.signature(node)
+	}
+	e.out.Functions = append(e.out.Functions, el)
+	return len(e.out.Functions) - 1
+}
 
-	// ─── FUNCTIONS & METHODS ─────────────────────────────────────────────────
-	case "function_declaration", "function_definition", "function_item":
-		// Works across Go, JS/TS, Python, C/C++, Rust, PHP
-		name := extractFunctionName(node, sourceCode)
-		if name != "" {
+func (e *extractor) addVariable(name, scope, content string, line, end int) {
+	e.out.Variables = append(e.out.Variables, CodeElement{
+		Name: name, Kind: "Variable", Scope: scope, Line: line, EndLine: end, Content: content,
+	})
+}
+
+// visit records the declaration at node and returns the scope and enclosing function for its children.
+func (e *extractor) visit(node *sitter.Node, role nodeRole, scope string, function int) (string, int) {
+	switch role {
+	case roleFunction:
+		if name := e.functionName(node); name != "" {
 			kind := "Function"
-			if scope != "" && (lang == "python" || lang == "rust" || lang == "php") {
+			if scope != "" && (e.lang == "python" || e.lang == "rust" || e.lang == "php") {
 				kind = "Method"
 			}
-			nextFunction = name
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:      name,
-				Kind:      kind,
-				Line:      startLine,
-				EndLine:   endLine,
-				Content:   node.Content(sourceCode),
-				Scope:     scope,
-				Signature: signatureOf(node, sourceCode),
-			})
+			return joinScope(scope, name), e.addFunction(node, name, kind, scope, true)
 		}
 
-	case "method_declaration", "method_definition", "method":
-		// Works across Go, Java, C#, JS/TS classes, PHP, Ruby
-		name := extractMethodName(node, sourceCode)
-		if name != "" {
-			kind := "Method"
-			methodScope := scope
-
-			// In Go: extract receiver type as the method scope (e.g. "Server" or "*Server")
-			if lang == "go" {
-				if rcvr := node.ChildByFieldName("receiver"); rcvr != nil {
-					rcvrType := extractGoReceiverType(rcvr, sourceCode)
-					if rcvrType != "" {
-						methodScope = rcvrType
-					}
+	case roleMethod:
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			break
+		}
+		name := e.text(nameNode)
+		kind := "Method"
+		if name == "constructor" {
+			kind = "Constructor"
+		}
+		methodScope := scope
+		if e.lang == "go" {
+			if receiver := node.ChildByFieldName("receiver"); receiver != nil {
+				if t := receiverType(e.text(receiver)); t != "" {
+					methodScope = t
 				}
 			}
+		}
+		return joinScope(methodScope, name), e.addFunction(node, name, kind, methodScope, true)
 
-			// In JS/TS: constructor method
-			if name == "constructor" {
+	case roleSingletonMethod, roleConstructor:
+		if name := e.nameOf(node); name != "" {
+			kind := "Method"
+			if role == roleConstructor {
 				kind = "Constructor"
 			}
-
-			nextFunction = name
-			nextScope = joinScope(methodScope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:      name,
-				Kind:      kind,
-				Line:      startLine,
-				EndLine:   endLine,
-				Content:   node.Content(sourceCode),
-				Scope:     methodScope,
-				Signature: signatureOf(node, sourceCode),
-			})
+			return joinScope(scope, name), e.addFunction(node, name, kind, scope, true)
 		}
 
-	case "singleton_method":
-		// Ruby def self.method_name
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextFunction = name
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:      name,
-				Kind:      "Method",
-				Line:      startLine,
-				EndLine:   endLine,
-				Content:   node.Content(sourceCode),
-				Scope:     scope,
-				Signature: signatureOf(node, sourceCode),
-			})
+	case roleClass, roleClassSpecifier, roleInterface, roleStruct, roleEnum, roleTrait, roleRubyModule:
+		if name := e.nameOf(node); name != "" {
+			e.addFunction(node, name, containerKind[role], scope, false)
+			return joinScope(scope, name), function
 		}
 
-	case "constructor_declaration":
-		// Java, C#
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextFunction = name
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:      name,
-				Kind:      "Constructor",
-				Line:      startLine,
-				EndLine:   endLine,
-				Content:   node.Content(sourceCode),
-				Scope:     scope,
-				Signature: signatureOf(node, sourceCode),
-			})
-		}
-
-	// ─── CLASSES, STRUCTS, INTERFACES, TRAITS, ENUMS ─────────────────────────
-	case "class_definition", "class_declaration", "class":
-		// Python, JS/TS, Java, C#, Ruby, PHP
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:    name,
-				Kind:    "Class",
-				Line:    startLine,
-				EndLine: endLine,
-				Content: node.Content(sourceCode),
-				Scope:   scope,
-			})
-		}
-
-	case "interface_declaration":
-		// Java, C#, TypeScript, PHP
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:    name,
-				Kind:    "Interface",
-				Line:    startLine,
-				EndLine: endLine,
-				Content: node.Content(sourceCode),
-				Scope:   scope,
-			})
-		}
-
-	case "struct_declaration", "struct_item", "class_specifier", "struct_specifier":
-		// C, C++, C#, Rust
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			kind := "Struct"
-			if nodeType == "class_specifier" {
-				kind = "Class"
+	case roleGoType:
+		eachChild(node, func(child *sitter.Node) {
+			if child.Type() != "type_spec" {
+				return
 			}
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:    name,
-				Kind:    kind,
-				Line:    startLine,
-				EndLine: endLine,
-				Content: node.Content(sourceCode),
-				Scope:   scope,
-			})
-		}
-
-	case "enum_declaration", "enum_item":
-		// Java, C#, Rust
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:    name,
-				Kind:    "Enum",
-				Line:    startLine,
-				EndLine: endLine,
-				Content: node.Content(sourceCode),
-				Scope:   scope,
-			})
-		}
-
-	case "trait_declaration", "trait_item":
-		// Rust, PHP
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:    name,
-				Kind:    "Trait",
-				Line:    startLine,
-				EndLine: endLine,
-				Content: node.Content(sourceCode),
-				Scope:   scope,
-			})
-		}
-
-	case "type_declaration":
-		// Go type Foo struct / type Bar interface
-		for i := 0; i < int(node.ChildCount()); i++ {
-			child := node.Child(i)
-			if child.Type() == "type_spec" {
-				typeName := extractNodeFieldOrChild(child, "name", sourceCode)
-				if typeName != "" {
-					typeKind := "Type"
-					if tChild := child.ChildByFieldName("type"); tChild != nil {
-						switch tChild.Type() {
-						case "struct_type":
-							typeKind = "Struct"
-						case "interface_type":
-							typeKind = "Interface"
-						}
-					}
-					contextData.Functions = append(contextData.Functions, CodeElement{
-						Name:    typeName,
-						Kind:    typeKind,
-						Line:    int(child.StartPoint().Row) + 1,
-						EndLine: int(child.EndPoint().Row) + 1,
-						Content: child.Content(sourceCode),
-						Scope:   scope,
-					})
+			name := e.nameOf(child)
+			if name == "" {
+				return
+			}
+			kind := "Type"
+			if t := child.ChildByFieldName("type"); t != nil {
+				switch t.Type() {
+				case "struct_type":
+					kind = "Struct"
+				case "interface_type":
+					kind = "Interface"
 				}
 			}
-		}
-
-	case "impl_item":
-		// Rust impl Foo / impl Bar for Foo
-		if typeNode := node.ChildByFieldName("type"); typeNode != nil {
-			implType := typeNode.Content(sourceCode)
-			nextScope = joinScope(scope, implType)
-		}
-
-	case "module":
-		// Ruby module Foo
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextScope = joinScope(scope, name)
-			contextData.Functions = append(contextData.Functions, CodeElement{
-				Name:    name,
-				Kind:    "Module",
-				Line:    startLine,
-				EndLine: endLine,
-				Content: node.Content(sourceCode),
-				Scope:   scope,
-			})
-		}
-
-	case "namespace_declaration":
-		// C# namespace Foo
-		name := extractNodeFieldOrChild(node, "name", sourceCode)
-		if name != "" {
-			nextScope = joinScope(scope, name)
-		}
-
-	// ─── VARIABLES & DECLARATIONS ────────────────────────────────────────────
-	case "assignment":
-		// Python, Ruby, PHP
-		if left := node.ChildByFieldName("left"); left != nil {
-			varName := left.Content(sourceCode)
-			if varName != "" && !strings.Contains(varName, ".") && !strings.Contains(varName, "[") {
-				contextData.Variables = append(contextData.Variables, CodeElement{
-					Name:    varName,
-					Kind:    "Variable",
-					Line:    startLine,
-					EndLine: endLine,
-					Content: node.Content(sourceCode),
-					Scope:   scope,
-				})
-			}
-		}
-
-	case "lexical_declaration", "variable_declaration":
-		// JavaScript, TypeScript
-		for i := 0; i < int(node.ChildCount()); i++ {
-			child := node.Child(i)
-			if child.Type() != "variable_declarator" {
-				continue
-			}
-			nameNode := child.ChildByFieldName("name")
-			valueNode := child.ChildByFieldName("value")
-			if nameNode == nil {
-				continue
-			}
-			valueContent := ""
-			if valueNode != nil {
-				valueContent = valueNode.Content(sourceCode)
-			}
-			switch nameNode.Type() {
-			case "identifier":
-				name := nameNode.Content(sourceCode)
-				line := int(nameNode.StartPoint().Row) + 1
-				endL := int(nameNode.EndPoint().Row) + 1
-				if IsFunctionLike(valueNode) {
-					childFunction := name
-					childScope := joinScope(scope, name)
-					contextData.Functions = append(contextData.Functions, CodeElement{
-						Name:      name,
-						Kind:      "Function",
-						Line:      line,
-						EndLine:   endL,
-						Content:   valueContent,
-						Scope:     scope,
-						Signature: signatureOf(valueNode, sourceCode),
-					})
-					if valueNode != nil {
-						extractLanguageData(valueNode, sourceCode, contextData, childScope, childFunction, lang)
-					}
-				} else {
-					contextData.Variables = append(contextData.Variables, CodeElement{
-						Name:    name,
-						Kind:    "Variable",
-						Line:    line,
-						EndLine: endL,
-						Content: valueContent,
-						Scope:   scope,
-					})
-				}
-			case "array_pattern", "object_pattern":
-				identifiers := ExtractPatternIdentifiers(nameNode, sourceCode, valueContent)
-				for j := range identifiers {
-					identifiers[j].Scope = scope
-					identifiers[j].EndLine = endLine
-				}
-				contextData.Variables = append(contextData.Variables, identifiers...)
-			}
-		}
-		return
-
-	case "var_declaration", "const_declaration":
-		// Go var x / const y
-		for i := 0; i < int(node.ChildCount()); i++ {
-			spec := node.Child(i)
-			if spec.Type() == "var_spec" || spec.Type() == "const_spec" {
-				nameNode := spec.ChildByFieldName("name")
-				if nameNode != nil {
-					contextData.Variables = append(contextData.Variables, CodeElement{
-						Name:    nameNode.Content(sourceCode),
-						Kind:    "Variable",
-						Line:    int(nameNode.StartPoint().Row) + 1,
-						EndLine: int(spec.EndPoint().Row) + 1,
-						Content: spec.Content(sourceCode),
-						Scope:   scope,
-					})
-				}
-			}
-		}
-
-	case "short_var_declaration":
-		// Go x := 1
-		if left := node.ChildByFieldName("left"); left != nil {
-			for i := 0; i < int(left.ChildCount()); i++ {
-				child := left.Child(i)
-				if child.Type() == "identifier" {
-					contextData.Variables = append(contextData.Variables, CodeElement{
-						Name:    child.Content(sourceCode),
-						Kind:    "Variable",
-						Line:    startLine,
-						EndLine: endLine,
-						Content: node.Content(sourceCode),
-						Scope:   scope,
-					})
-				}
-			}
-		}
-
-	case "let_declaration", "const_item", "static_item":
-		// Rust let / const / static
-		nameNode := node.ChildByFieldName("pattern")
-		if nameNode == nil {
-			nameNode = node.ChildByFieldName("name")
-		}
-		if nameNode != nil {
-			contextData.Variables = append(contextData.Variables, CodeElement{
-				Name:    nameNode.Content(sourceCode),
-				Kind:    "Variable",
-				Line:    startLine,
-				EndLine: endLine,
-				Content: node.Content(sourceCode),
-				Scope:   scope,
-			})
-		}
-
-	case "field_declaration", "local_variable_declaration":
-		// Java, C#
-		for i := 0; i < int(node.ChildCount()); i++ {
-			child := node.Child(i)
-			if child.Type() == "variable_declarator" {
-				nameNode := child.ChildByFieldName("name")
-				if nameNode != nil {
-					contextData.Variables = append(contextData.Variables, CodeElement{
-						Name:    nameNode.Content(sourceCode),
-						Kind:    "Variable",
-						Line:    startLine,
-						EndLine: endLine,
-						Content: child.Content(sourceCode),
-						Scope:   scope,
-					})
-				}
-			}
-		}
-
-	// ─── IMPORTS ─────────────────────────────────────────────────────────────
-	case "import_statement", "import_from_statement", "import_declaration", "preproc_include", "using_directive", "use_declaration", "namespace_use_declaration":
-		importText := strings.TrimSpace(node.Content(sourceCode))
-		contextData.Imports = append(contextData.Imports, CodeElement{
-			Name:    importText,
-			Kind:    "Import",
-			Line:    startLine,
-			EndLine: endLine,
-			Content: importText,
-			Scope:   scope,
+			e.addFunction(child, name, kind, scope, false)
 		})
 
-	// ─── HTML ELEMENTS ───────────────────────────────────────────────────────
-	case "element":
-		if lang == "html" {
-			if startTag := node.Child(0); startTag != nil && startTag.Type() == "start_tag" {
-				if tagName := startTag.Child(1); tagName != nil {
-					name := tagName.Content(sourceCode)
-					contextData.Functions = append(contextData.Functions, CodeElement{
-						Name:    name,
-						Kind:    "Element",
-						Line:    startLine,
-						EndLine: endLine,
-						Content: node.Content(sourceCode),
-						Scope:   scope,
-					})
+	case roleRustImpl:
+		if t := node.ChildByFieldName("type"); t != nil {
+			return joinScope(scope, e.text(t)), function
+		}
+
+	case roleNamespace:
+		if name := e.nameOf(node); name != "" {
+			return joinScope(scope, name), function
+		}
+
+	case roleAssignment:
+		if left := node.ChildByFieldName("left"); left != nil {
+			if name := e.text(left); name != "" && !strings.ContainsAny(name, ".[") {
+				e.addVariable(name, scope, e.text(node), startLine(node), endLine(node))
+			}
+		}
+
+	case roleGoVar:
+		eachChild(node, func(spec *sitter.Node) {
+			if t := spec.Type(); t != "var_spec" && t != "const_spec" {
+				return
+			}
+			if name := spec.ChildByFieldName("name"); name != nil {
+				e.addVariable(e.text(name), scope, e.text(spec), startLine(name), endLine(spec))
+			}
+		})
+
+	case roleGoShortVar:
+		if left := node.ChildByFieldName("left"); left != nil {
+			eachChild(left, func(child *sitter.Node) {
+				if child.Type() == "identifier" {
+					e.addVariable(e.text(child), scope, e.text(node), startLine(node), endLine(node))
 				}
+			})
+		}
+
+	case roleRustBinding:
+		name := node.ChildByFieldName("pattern")
+		if name == nil {
+			name = node.ChildByFieldName("name")
+		}
+		if name != nil {
+			e.addVariable(e.text(name), scope, e.text(node), startLine(node), endLine(node))
+		}
+
+	case roleField:
+		eachChild(node, func(child *sitter.Node) {
+			if child.Type() != "variable_declarator" {
+				return
+			}
+			if name := child.ChildByFieldName("name"); name != nil {
+				e.addVariable(e.text(name), scope, e.text(child), startLine(node), endLine(node))
+			}
+		})
+
+	case roleImport:
+		text := strings.TrimSpace(e.text(node))
+		e.out.Imports = append(e.out.Imports, CodeElement{
+			Name: text, Kind: "Import", Line: startLine(node), EndLine: endLine(node), Content: text, Scope: scope,
+		})
+
+	case roleElement:
+		if tag := node.Child(0); tag != nil && tag.Type() == "start_tag" {
+			if name := tag.Child(1); name != nil {
+				e.addFunction(node, e.text(name), "Element", scope, false)
 			}
 		}
 
-	// ─── CALLS ───────────────────────────────────────────────────────────────
-	case "call_expression", "call", "method_invocation", "invocation_expression", "function_call_expression":
-		if nextFunction != "" {
-			callName := extractCallName(node, sourceCode)
-			if callName != "" {
-				recordCallOnFunction(contextData, nextFunction, callName)
+	case roleCall:
+		if function != noFunction {
+			e.recordCall(function, e.calleeName(node))
+		}
+	}
+	return scope, function
+}
+
+var containerKind = map[nodeRole]string{
+	roleClass: "Class", roleClassSpecifier: "Class", roleInterface: "Interface",
+	roleStruct: "Struct", roleEnum: "Enum", roleTrait: "Trait", roleRubyModule: "Module",
+}
+
+func (e *extractor) jsDeclaration(node *sitter.Node, scope string) {
+	eachChild(node, func(child *sitter.Node) {
+		if child.Type() != "variable_declarator" {
+			return
+		}
+		nameNode := child.ChildByFieldName("name")
+		if nameNode == nil {
+			return
+		}
+		value := child.ChildByFieldName("value")
+		content := ""
+		if value != nil {
+			content = e.text(value)
+		}
+		switch nameNode.Type() {
+		case "identifier":
+			name := e.text(nameNode)
+			if !isFunctionLike(value) {
+				e.addVariable(name, scope, content, startLine(nameNode), endLine(child))
+				e.quietUntil = max(e.quietUntil, child.EndByte())
+				return
 			}
+			e.out.Functions = append(e.out.Functions, CodeElement{
+				Name: name, Kind: "Function", Scope: scope, Content: content, Signature: e.signature(value),
+				Line: startLine(nameNode), EndLine: endLine(child),
+			})
+			e.frames = append(e.frames, frame{value.StartByte(), value.EndByte(), joinScope(scope, name), len(e.out.Functions) - 1})
+		case "array_pattern", "object_pattern":
+			e.patternNames(nameNode, scope, content, endLine(node))
+			e.quietUntil = max(e.quietUntil, child.EndByte())
 		}
-	}
-
-	// Recurse into children with updated scope and current function
-	for i := 0; i < int(node.ChildCount()); i++ {
-		extractLanguageData(node.Child(i), sourceCode, contextData, nextScope, nextFunction, lang)
-	}
+	})
 }
 
-// extractFunctionName extracts function name across diverse grammars.
-func extractFunctionName(node *sitter.Node, sourceCode []byte) string {
-	if nameNode := node.ChildByFieldName("name"); nameNode != nil {
-		return nameNode.Content(sourceCode)
-	}
-	// In C/C++: declarator can be function_declarator
-	if decl := node.ChildByFieldName("declarator"); decl != nil {
-		return extractCDeclaratorName(decl, sourceCode)
-	}
-	return ""
-}
-
-// extractMethodName extracts method name across diverse grammars.
-func extractMethodName(node *sitter.Node, sourceCode []byte) string {
-	if nameNode := node.ChildByFieldName("name"); nameNode != nil {
-		return nameNode.Content(sourceCode)
-	}
-	return ""
-}
-
-// extractNodeFieldOrChild attempts to extract content by field name, or falls back to first identifier child.
-func extractNodeFieldOrChild(node *sitter.Node, field string, sourceCode []byte) string {
-	if child := node.ChildByFieldName(field); child != nil {
-		return child.Content(sourceCode)
-	}
-	for i := 0; i < int(node.ChildCount()); i++ {
-		c := node.Child(i)
-		if c.Type() == "identifier" || c.Type() == "type_identifier" || c.Type() == "constant" {
-			return c.Content(sourceCode)
+func (e *extractor) patternNames(node *sitter.Node, scope, content string, end int) {
+	eachChild(node, func(child *sitter.Node) {
+		switch child.Type() {
+		case "identifier", "shorthand_property_identifier_pattern":
+			e.addVariable(e.text(child), scope, content, startLine(child), end)
+		case "assignment_pattern":
+			if left := child.ChildByFieldName("left"); left != nil && left.Type() == "identifier" {
+				e.addVariable(e.text(left), scope, content, startLine(left), end)
+			}
+		case "array_pattern", "object_pattern":
+			e.patternNames(child, scope, content, end)
 		}
-	}
-	return ""
+	})
 }
 
-// extractGoReceiverType extracts the receiver type name for a Go method (e.g. "Server" or "*Server").
-func extractGoReceiverType(rcvrNode *sitter.Node, sourceCode []byte) string {
-	content := strings.TrimSpace(rcvrNode.Content(sourceCode))
-	content = strings.TrimPrefix(content, "(")
-	content = strings.TrimSuffix(content, ")")
-	parts := strings.Fields(content)
-	if len(parts) >= 2 {
-		return parts[len(parts)-1]
+func (e *extractor) recordCall(function int, name string) {
+	if name == "" {
+		return
 	}
-	if len(parts) == 1 {
-		return parts[0]
+	for len(e.calls) <= function {
+		e.calls = append(e.calls, nil)
 	}
-	return ""
+	if e.calls[function] == nil {
+		e.calls[function] = make(map[string]struct{})
+	}
+	if _, seen := e.calls[function][name]; seen {
+		return
+	}
+	e.calls[function][name] = struct{}{}
+	e.out.Functions[function].Calls = append(e.out.Functions[function].Calls, name)
 }
 
-// extractCDeclaratorName extracts the identifier from C/C++ nested declarators.
-func extractCDeclaratorName(node *sitter.Node, sourceCode []byte) string {
+func (e *extractor) functionName(node *sitter.Node) string {
+	if name := node.ChildByFieldName("name"); name != nil {
+		return e.text(name)
+	}
+	return e.declaratorName(node.ChildByFieldName("declarator"))
+}
+
+func (e *extractor) declaratorName(node *sitter.Node) string {
 	if node == nil {
 		return ""
 	}
 	switch node.Type() {
 	case "identifier", "field_identifier":
-		return node.Content(sourceCode)
+		return e.text(node)
 	case "function_declarator", "pointer_declarator", "parenthesized_declarator":
-		if d := node.ChildByFieldName("declarator"); d != nil {
-			return extractCDeclaratorName(d, sourceCode)
+		if inner := node.ChildByFieldName("declarator"); inner != nil {
+			return e.declaratorName(inner)
 		}
-		if node.ChildCount() > 0 {
-			return extractCDeclaratorName(node.Child(0), sourceCode)
-		}
+		return e.declaratorName(node.Child(0))
 	case "qualified_identifier":
-		if n := node.ChildByFieldName("name"); n != nil {
-			return n.Content(sourceCode)
+		if name := node.ChildByFieldName("name"); name != nil {
+			return e.text(name)
 		}
 	}
 	return ""
 }
 
-// extractCallName extracts callee identifier for call expressions across languages.
-func extractCallName(node *sitter.Node, sourceCode []byte) string {
-	callee := node.ChildByFieldName("function")
-	if callee == nil {
-		callee = node.ChildByFieldName("name")
+func (e *extractor) nameOf(node *sitter.Node) string {
+	if name := node.ChildByFieldName("name"); name != nil {
+		return e.text(name)
 	}
-	if callee == nil {
-		callee = node.ChildByFieldName("method")
+	found := ""
+	eachChild(node, func(child *sitter.Node) {
+		if found != "" {
+			return
+		}
+		switch child.Type() {
+		case "identifier", "type_identifier", "constant":
+			found = e.text(child)
+		}
+	})
+	return found
+}
+
+func (e *extractor) calleeName(node *sitter.Node) string {
+	for _, field := range [...]string{"function", "name", "method"} {
+		if callee := node.ChildByFieldName(field); callee != nil {
+			return strings.TrimSpace(e.text(callee))
+		}
 	}
-	if callee == nil && node.ChildCount() > 0 {
-		callee = node.Child(0)
-	}
-	if callee != nil {
-		return strings.TrimSpace(callee.Content(sourceCode))
+	if callee := node.Child(0); callee != nil {
+		return strings.TrimSpace(e.text(callee))
 	}
 	return ""
 }
 
-// recordCallOnFunction appends callName to the matching function's Calls list without duplicates.
-func recordCallOnFunction(contextData *ASTContext, funcName, callName string) {
-	for i := range contextData.Functions {
-		if contextData.Functions[i].Name == funcName {
-			for _, existing := range contextData.Functions[i].Calls {
-				if existing == callName {
-					return
-				}
-			}
-			contextData.Functions[i].Calls = append(contextData.Functions[i].Calls, callName)
+func (e *extractor) signature(node *sitter.Node) string {
+	if params := node.ChildByFieldName("parameters"); params != nil {
+		return e.text(params)
+	}
+	return ""
+}
+
+func isFunctionLike(node *sitter.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Type() {
+	case "arrow_function", "function", "function_expression":
+		return true
+	}
+	return false
+}
+
+func receiverType(receiver string) string {
+	receiver = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(receiver), "("), ")")
+	parts := strings.Fields(receiver)
+	if len(parts) == 0 {
+		return ""
+	}
+	return parts[len(parts)-1]
+}
+
+func joinScope(parent, name string) string {
+	switch {
+	case parent == "":
+		return name
+	case name == "":
+		return parent
+	default:
+		return parent + "." + name
+	}
+}
+
+func startLine(node *sitter.Node) int { return int(node.StartPoint().Row) + 1 }
+
+func endLine(node *sitter.Node) int { return int(node.EndPoint().Row) + 1 }
+
+// eachChild uses a cursor because Node.Child(i) rescans from the first child on every call.
+func eachChild(node *sitter.Node, visit func(*sitter.Node)) {
+	cursor := sitter.NewTreeCursor(node)
+	defer cursor.Close()
+	if !cursor.GoToFirstChild() {
+		return
+	}
+	for {
+		visit(cursor.CurrentNode())
+		if !cursor.GoToNextSibling() {
 			return
 		}
 	}
 }
 
-// collectDiagnostics collects syntax errors and missing nodes across the tree.
-func collectDiagnostics(node *sitter.Node, sourceCode []byte, diagnostics *[]Diagnostic) {
-	if node == nil {
+const maxDiagnostics = 50
+
+func collectDiagnostics(node *sitter.Node, source string, out *[]Diagnostic) {
+	if node == nil || len(*out) >= maxDiagnostics || !(node.HasError() || node.IsMissing()) {
 		return
 	}
-	if node.IsMissing() {
-		*diagnostics = append(*diagnostics, Diagnostic{
-			Message:  "missing " + node.Type(),
-			Line:     int(node.StartPoint().Row) + 1,
-			Column:   int(node.StartPoint().Column) + 1,
-			Severity: "error",
-		})
-	} else if node.Type() == "ERROR" {
-		content := node.Content(sourceCode)
+	position := node.StartPoint()
+	diagnostic := Diagnostic{Line: int(position.Row) + 1, Column: int(position.Column) + 1, Severity: "error"}
+	switch {
+	case node.IsMissing():
+		diagnostic.Message = "missing " + node.Type()
+		*out = append(*out, diagnostic)
+	case node.IsError():
+		content := source[node.StartByte():node.EndByte()]
 		if len(content) > 40 {
-			content = content[:40] + "..."
+			content = strings.ToValidUTF8(content[:40], "") + "..."
 		}
-		*diagnostics = append(*diagnostics, Diagnostic{
-			Message:  "syntax error near " + content,
-			Line:     int(node.StartPoint().Row) + 1,
-			Column:   int(node.StartPoint().Column) + 1,
-			Severity: "error",
-		})
+		diagnostic.Message = "syntax error near " + content
+		*out = append(*out, diagnostic)
 	}
-	for i := 0; i < int(node.ChildCount()); i++ {
-		collectDiagnostics(node.Child(i), sourceCode, diagnostics)
-	}
+	eachChild(node, func(child *sitter.Node) { collectDiagnostics(child, source, out) })
 }

@@ -4,27 +4,14 @@ package parser
 type Tier int
 
 const (
-	// TierUnsupported represents languages with no Tree-Sitter grammar.
-	// They fall back to text-diff analysis.
 	TierUnsupported Tier = 0
 
-	// Tier1 represents primary languages: full AST extraction, scopes,
-	// signatures, variables, imports, calls, and conflict analysis.
 	Tier1 Tier = 1
 
-	// Tier2 represents major compiled/enterprise languages with AST extraction,
-	// classes, methods, constructors, variables, imports, and calls.
 	Tier2 Tier = 2
 
-	// Tier3 represents scripting, systems, and markup languages with AST extraction.
 	Tier3 Tier = 3
 
-	// Tier5 represents extended languages and data/config formats whose
-	// grammars ship natively with the pinned tree-sitter module. Extraction is
-	// best-effort: declarations that match the shared node rules are captured,
-	// otherwise the file still parses without falling back to text-only mode.
-	// Languages whose grammars are NOT bundled (Dart, SQL, JSON) stay
-	// TierUnsupported deliberately — see the Tier-5 decision notes.
 	Tier5 Tier = 5
 )
 
@@ -42,9 +29,7 @@ type LanguageInfo struct {
 	SupportsRanges  bool     `json:"supportsRanges"`
 }
 
-// LanguageRegistry maps canonical language names to their capability profiles.
 var LanguageRegistry = map[string]LanguageInfo{
-	// ─── Tier 1: Primary Languages ──────────────────────────────────────────
 	"python": {
 		Name:            "python",
 		Tier:            Tier1,
@@ -106,7 +91,6 @@ var LanguageRegistry = map[string]LanguageInfo{
 		SupportsRanges:  true,
 	},
 
-	// ─── Tier 2: Enterprise & Systems Languages ──────────────────────────────
 	"java": {
 		Name:            "java",
 		Tier:            Tier2,
@@ -156,7 +140,6 @@ var LanguageRegistry = map[string]LanguageInfo{
 		SupportsRanges:  true,
 	},
 
-	// ─── Tier 3: Systems, Scripting & Markup ─────────────────────────────────
 	"rust": {
 		Name:            "rust",
 		Tier:            Tier3,
@@ -206,7 +189,6 @@ var LanguageRegistry = map[string]LanguageInfo{
 		SupportsRanges:  true,
 	},
 
-	// ─── Tier 5: Extended languages & data/config formats ────────────────────
 	"kotlin": {
 		Name:            "kotlin",
 		Tier:            Tier5,
@@ -279,8 +261,6 @@ var LanguageRegistry = map[string]LanguageInfo{
 		SupportsCalls:   false,
 		SupportsRanges:  true,
 	},
-	// Dockerfiles have no file extension; they are matched by base name in
-	// GetLanguageName rather than through FileExtensions.
 	"dockerfile": {
 		Name:            "dockerfile",
 		Tier:            Tier5,

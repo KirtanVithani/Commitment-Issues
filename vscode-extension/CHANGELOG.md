@@ -2,6 +2,10 @@
 
 All notable changes to the Commitment Issues VS Code extension are documented here.
 
+## Unreleased
+
+- Any provider listed by `ci ai` can be used, and the saved choice is the default.
+
 ## [0.1.0] — 2026-12-02
 
 First public release.

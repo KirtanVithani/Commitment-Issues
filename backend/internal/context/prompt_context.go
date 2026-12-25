@@ -11,31 +11,18 @@ import (
 
 type PromptContextIR struct {
 	RepositorySummary string               `json:"repositorySummary"`
-	// RepositoryReadme is an excerpt of the repo-root README, loaded once per
-	// repository and shared across all conflict files in that run. The field
-	// name is the contract the frontend already consumes; do not rename it.
-	RepositoryReadme string               `json:"repositoryReadme,omitempty"`
-	Files            []string             `json:"files"`
-	Functions        []parser.CodeElement `json:"functions"`
-	// Variables holds conflict-scope variable declarations. They are the last
-	// thing trimmed when applying the soft prompt budget (AI_TARGET_PROMPT_TOKENS).
-	Variables []parser.CodeElement `json:"variables,omitempty"`
-	Imports   []string             `json:"imports"`
-	Context   string               `json:"context"`
-	// EstimatedTokens is a cheap (bytes/4) approximation of the rendered
-	// context size, used for soft prompt budgeting.
-	EstimatedTokens int `json:"estimatedTokens"`
+	RepositoryReadme  string               `json:"repositoryReadme,omitempty"`
+	Files             []string             `json:"files"`
+	Functions         []parser.CodeElement `json:"functions"`
+	Variables         []parser.CodeElement `json:"variables,omitempty"`
+	Imports           []string             `json:"imports"`
+	Context           string               `json:"context"`
+	EstimatedTokens   int                  `json:"estimatedTokens"`
 }
 
-// DefaultTargetPromptTokens is the soft prompt-context budget used when no
-// AI_TARGET_PROMPT_TOKENS override is supplied. It is deliberately generous:
-// it only trims the auxiliary context, never the collision payload.
 const DefaultTargetPromptTokens = 8000
 
 // BuildPromptContext constructs the PromptContextIR for one conflicted file.
-// repositoryReadme is the repo-root README excerpt (may be empty when README
-// is absent or when the feature is disabled); it is included verbatim in the
-// rendered context and stored on the IR for the frontend.
 func BuildPromptContext(repositorySummary, repositoryReadme string, files []string, scope semantic.SemanticGraph, ourASTData, theirASTData parser.ASTContext) PromptContextIR {
 	functionByKey := buildCodeElementIndex(ourASTData)
 	for key, element := range buildCodeElementIndex(theirASTData) {
@@ -101,22 +88,12 @@ func BuildPromptContext(repositorySummary, repositoryReadme string, files []stri
 	}
 }
 
-// ApplyTargetBudget trims an assembled prompt context so its estimated size
-// fits within targetTokens. Trimming follows a strict, documented order:
-//
-//	1. the README excerpt,
-//	2. functions (from the tail, never the collision payload),
-//	3. variables (from the tail).
-//
-// The collision payload is not part of PromptContextIR — it is supplied
-// separately to the resolver — so it can never be trimmed here. A
-// targetTokens <= 0 disables budgeting.
+// ApplyTargetBudget trims an assembled prompt context so its estimated size fits within targetTokens.
 func ApplyTargetBudget(ir PromptContextIR, targetTokens int) PromptContextIR {
 	if targetTokens <= 0 || ir.EstimatedTokens <= targetTokens {
 		return ir
 	}
 
-	// 1. Drop the README excerpt first.
 	if ir.RepositoryReadme != "" {
 		ir = rerender(ir, "", ir.Functions, ir.Variables)
 		if ir.EstimatedTokens <= targetTokens {
@@ -124,24 +101,20 @@ func ApplyTargetBudget(ir PromptContextIR, targetTokens int) PromptContextIR {
 		}
 	}
 
-	// 2. Trim functions from the tail.
-	functions := append([]parser.CodeElement(nil), ir.Functions...)
-	for len(functions) > 0 && ir.EstimatedTokens > targetTokens {
-		functions = functions[:len(functions)-1]
-		ir = rerender(ir, "", functions, ir.Variables)
+	functions, variables := ir.Functions, ir.Variables
+	keep := func(count int, trimmed func(int) PromptContextIR) PromptContextIR {
+		fits := sort.Search(count+1, func(dropped int) bool {
+			return trimmed(count-dropped).EstimatedTokens <= targetTokens
+		})
+		return trimmed(max(count-fits, 0))
 	}
-
-	// 3. Trim variables from the tail.
-	variables := append([]parser.CodeElement(nil), ir.Variables...)
-	for len(variables) > 0 && ir.EstimatedTokens > targetTokens {
-		variables = variables[:len(variables)-1]
-		ir = rerender(ir, "", functions, variables)
+	ir = keep(len(functions), func(n int) PromptContextIR { return rerender(ir, "", functions[:n], variables) })
+	if ir.EstimatedTokens <= targetTokens {
+		return ir
 	}
-
-	return ir
+	return keep(len(variables), func(n int) PromptContextIR { return rerender(ir, "", nil, variables[:n]) })
 }
 
-// rerender rebuilds the rendered context and token estimate after a trim.
 func rerender(ir PromptContextIR, readme string, functions, variables []parser.CodeElement) PromptContextIR {
 	language := ""
 	if len(ir.Files) > 0 {
@@ -155,8 +128,6 @@ func rerender(ir PromptContextIR, readme string, functions, variables []parser.C
 	return ir
 }
 
-// mergeImports combines import statements from both sides of a conflict,
-// deduplicated and deterministically sorted.
 func mergeImports(ourASTData, theirASTData parser.ASTContext) []string {
 	seen := make(map[string]struct{})
 	merged := make([]string, 0, len(ourASTData.Imports)+len(theirASTData.Imports))
@@ -196,9 +167,6 @@ func buildCodeElementIndex(ctx parser.ASTContext) map[string]parser.CodeElement 
 	return index
 }
 
-// renderPromptContext builds the text payload that is sent to the AI model.
-// When repositoryReadme is non-empty a "Repository README (excerpt):" section
-// is rendered before "Files in scope" so the model has project context.
 func renderPromptContext(repositorySummary, repositoryReadme string, files []string, functions, variables []parser.CodeElement, imports []string, language string) string {
 	var builder strings.Builder
 
@@ -231,8 +199,6 @@ func renderPromptContext(repositorySummary, repositoryReadme string, files []str
 	if len(functions) == 0 {
 		builder.WriteString("- (none)\n")
 	} else {
-		// The fence label must match the actual language of the conflicted
-		// file; a wrong label (e.g. always javascript) mis-anchors the model.
 		fence := "```"
 		if language != "" {
 			fence = "```" + language
@@ -277,11 +243,6 @@ func renderPromptContext(repositorySummary, repositoryReadme string, files []str
 	return builder.String()
 }
 
-// isCallableKind reports whether a semantic node kind represents code that
-// can be rendered into the AI prompt as executable logic. Methods and
-// constructors are first-class alongside plain functions so object-oriented
-// conflict scopes (Go receivers, Java/C# classes, JS/TS classes, Python
-// methods) reach the model instead of being silently dropped.
 func isCallableKind(kind string) bool {
 	switch strings.ToLower(kind) {
 	case "function", "method", "constructor":

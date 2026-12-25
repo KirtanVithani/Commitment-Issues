@@ -3,12 +3,15 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	ai "CommitIssues/internal/ai"
 	"CommitIssues/internal/engine"
 	"CommitIssues/internal/runstate"
+	"CommitIssues/internal/settings"
 
 	"github.com/spf13/cobra"
 )
@@ -55,7 +58,6 @@ var resolveCmd = &cobra.Command{
 			fmt.Printf("[resolve] starting resolve command at %s\n", start.Format(time.RFC3339))
 		}
 
-		// Default uniformly to the current directory (parity with scan/analyze).
 		targetPath := "."
 		if len(args) > 0 {
 			targetPath = args[0]
@@ -64,13 +66,8 @@ var resolveCmd = &cobra.Command{
 		cfg := engine.DefaultConfig()
 		cfg.MaxConcurrency = concurrency
 
-		// Shared AI configuration precedence: CLI flags > environment
-		// variables (AI_*) > provider defaults. Nothing is hard-coded and
-		// providers/models are never switched silently.
 		cfg.AI = buildAIConfigFromFlags(cmd)
 
-		// README pre-context: CLI flags override env/defaults when explicitly
-		// set, preserving the flags > env > defaults invariant.
 		if cmd.Flags().Changed("readme-context") {
 			cfg.ReadmeContext = readmeContext
 		}
@@ -78,13 +75,11 @@ var resolveCmd = &cobra.Command{
 			cfg.ReadmeMaxBytes = readmeMaxBytes
 		}
 
-		// The pipeline-level confidence threshold keeps its Phase 1 meaning
-		// and validation; it also drives suggestion statuses.
 		cfg.ConfidenceThreshold = cfg.AI.ConfidenceThreshold
 		cfg.Timeout = timeout
 
-		// Configuration is validated before any scanning begins so invalid
-		// settings can never start analysis or deadlock the semaphore.
+		// Configuration is validated before any scanning begins so invalid settings can never start analysis or
+		// deadlock the semaphore.
 		if err := cfg.Validate(); err != nil {
 			return err
 		}
@@ -180,22 +175,20 @@ var resolveCmd = &cobra.Command{
 	},
 }
 
-// buildAIConfigFromFlags assembles the shared AI configuration with the
-// documented precedence: explicitly-set CLI flags override environment
-// variables, which override provider defaults. Unset flags never mask env
-// configuration and no provider/model is ever switched silently.
+func savedAIConfig() ai.Config {
+	store, err := settings.Open()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Warning:", err)
+	}
+	return store.Config()
+}
+
 func buildAIConfigFromFlags(cmd *cobra.Command) ai.Config {
-	cfg := ai.ConfigFromEnv()
+	cfg := savedAIConfig()
 	flags := cmd.Flags()
 	if flags.Changed("provider") {
 		cfg.Provider = strings.ToLower(strings.TrimSpace(provider))
-		// ConfigFromEnv baked in the Ollama fallback defaults because
-		// AI_PROVIDER was unset. Re-apply the selected provider's
-		// defaults for every field the user did not explicitly set via
-		// the environment, so `--provider gemini` uses gemini-3.5-flash
-		// and Google's endpoint instead of the Ollama model and base
-		// URL. Env-set fields are preserved and the flags applied below
-		// still win, keeping flags > environment > defaults intact.
+		// The loaded settings carry the Ollama fallback defaults because AI_PROVIDER was unset.
 		cfg = cfg.ApplyProviderDefaults(cfg.Provider)
 	}
 	if flags.Changed("model") {
@@ -227,11 +220,11 @@ func buildAIConfigFromFlags(cmd *cobra.Command) ai.Config {
 
 func init() {
 	resolveCmd.Flags().StringVarP(&apiKey, "key", "k", "", "API Key for the AI provider (env: AI_API_KEY)")
-	resolveCmd.Flags().StringVarP(&provider, "provider", "p", "", "AI Provider (ollama, gemini, groq; env: AI_PROVIDER; default: ollama)")
-	resolveCmd.Flags().StringVarP(&modelName, "model", "m", "", "Specific model name (env: AI_MODEL; default: qwen2.5-coder:7b for ollama)")
+	resolveCmd.Flags().StringVarP(&provider, "provider", "p", "", "AI provider; run ci ai for the list (env: AI_PROVIDER)")
+	resolveCmd.Flags().StringVarP(&modelName, "model", "m", "", "Model name (env: AI_MODEL)")
 	resolveCmd.Flags().StringVar(&baseURL, "url", "", "Custom base URL (env: AI_BASE_URL)")
 	resolveCmd.Flags().IntVarP(&threshold, "threshold", "t", ai.DefaultConfidenceThreshold, "Confidence threshold percentage (env: AI_CONFIDENCE_THRESHOLD)")
-	resolveCmd.Flags().IntVarP(&concurrency, "concurrency", "c", 4, "Max concurrent files")
+	resolveCmd.Flags().IntVarP(&concurrency, "concurrency", "c", runtime.NumCPU(), "Max concurrent files")
 	resolveCmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Overall analysis timeout (must be > 0)")
 	resolveCmd.Flags().IntVar(&retries, "retries", ai.DefaultRetryCount, "Retries per AI request for transient failures (env: AI_RETRIES)")
 	resolveCmd.Flags().DurationVar(&aiTimeout, "ai-timeout", ai.DefaultRequestTimeout, "Per-request AI timeout (env: AI_TIMEOUT)")

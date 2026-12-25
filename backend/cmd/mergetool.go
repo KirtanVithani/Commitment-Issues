@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strings"
 
-	ai "CommitIssues/internal/ai"
 	"CommitIssues/internal/engine"
 	"CommitIssues/internal/fileutil"
 
@@ -56,7 +55,7 @@ func runMergetool(ctx context.Context, baseFile, localFile, remoteFile, mergedFi
 	}
 
 	cfg := engine.DefaultConfig()
-	cfg.AI = ai.ConfigFromEnv()
+	cfg.AI = savedAIConfig()
 
 	result, err := engine.ResolveFileTriplet(ctx, mergedFile, string(base), string(local), string(remote), cfg)
 	if err != nil {

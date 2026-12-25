@@ -10,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"CommitIssues/internal/fileutil"
 
@@ -17,8 +18,8 @@ import (
 	bash "github.com/smacker/go-tree-sitter/bash"
 	c "github.com/smacker/go-tree-sitter/c"
 	cpp "github.com/smacker/go-tree-sitter/cpp"
-	css "github.com/smacker/go-tree-sitter/css"
 	csharp "github.com/smacker/go-tree-sitter/csharp"
+	css "github.com/smacker/go-tree-sitter/css"
 	dockerfile "github.com/smacker/go-tree-sitter/dockerfile"
 	golang "github.com/smacker/go-tree-sitter/golang"
 	html "github.com/smacker/go-tree-sitter/html"
@@ -39,10 +40,8 @@ import (
 )
 
 var (
-	// ErrFileTooLarge is returned when a source file exceeds the 10 MB limit.
 	ErrFileTooLarge = errors.New("file exceeds maximum supported size for AST parsing")
-	// ErrBinaryFile is returned when a file contains null bytes in its header.
-	ErrBinaryFile = errors.New("file is binary; cannot parse as source code")
+	ErrBinaryFile   = errors.New("file is binary; cannot parse as source code")
 )
 
 // Diagnostic represents a syntax error or parser warning located in source text.
@@ -50,11 +49,11 @@ type Diagnostic struct {
 	Message  string `json:"message"`
 	Line     int    `json:"line"`
 	Column   int    `json:"column"`
-	Severity string `json:"severity"` // "error", "warning"
+	Severity string `json:"severity"`
 }
 
-// CodeElement represents a syntactic declaration: function, class, method,
-// constructor, interface, struct, variable, or import.
+// CodeElement represents a syntactic declaration: function, class, method, constructor, interface, struct,
+// variable, or import.
 type CodeElement struct {
 	Name      string   `json:"name"`
 	Kind      string   `json:"kind"`
@@ -67,14 +66,11 @@ type CodeElement struct {
 	Signature string   `json:"signature,omitempty"`
 }
 
-// CurrentParserVersion is the active Tree-Sitter extraction parser version.
-const CurrentParserVersion = "1.0.0"
+const CurrentParserVersion = "2.0.0"
 
-// CurrentSchemaVersion is the schema version for extracted ASTContext.
 const CurrentSchemaVersion = "1.0.0"
 
-// ASTContext represents extracted symbols, imports, and parser diagnostics
-// from an analyzed file.
+// ASTContext represents extracted symbols, imports, and parser diagnostics from an analyzed file.
 type ASTContext struct {
 	Functions   []CodeElement `json:"functions"`
 	Variables   []CodeElement `json:"variables"`
@@ -123,8 +119,11 @@ func (ctx ASTContext) Clone() ASTContext {
 	return out
 }
 
-// NormalizeUTF8 removes UTF-8 BOM if present and ensures clean byte slice.
+// NormalizeUTF8 strips a byte-order mark, decoding UTF-16 when the mark says so.
 func NormalizeUTF8(input []byte) []byte {
+	if len(input) == 0 || (input[0] != 0xEF && input[0] != 0xFE && input[0] != 0xFF) {
+		return input
+	}
 	reader := transform.NewReader(bytes.NewReader(input), unicode.BOMOverride(transform.Nop))
 	if out, err := io.ReadAll(reader); err == nil {
 		return out
@@ -135,37 +134,29 @@ func NormalizeUTF8(input []byte) []byte {
 // GetLanguageName returns the canonical language name for filename, or "" if unsupported.
 func GetLanguageName(filename string) string {
 	base := strings.ToLower(filepath.Base(filename))
-	// Some formats (Dockerfile) have no extension and are recognised by name.
 	if base == "dockerfile" || base == "containerfile" {
 		return "dockerfile"
 	}
 	ext := strings.ToLower(filepath.Ext(filename))
-	for name, info := range LanguageRegistry {
-		for _, e := range info.FileExtensions {
-			if e == ext {
-				return name
-			}
-		}
-	}
-	return ""
+	return languageByExtension()[ext]
 }
 
-// GetLanguageTier returns the support tier (1, 2, 3, or TierUnsupported).
-func GetLanguageTier(filename string) Tier {
-	name := GetLanguageName(filename)
-	if name == "" {
-		return TierUnsupported
+var languageByExtension = sync.OnceValue(func() map[string]string {
+	index := make(map[string]string)
+	for name, info := range LanguageRegistry {
+		for _, ext := range info.FileExtensions {
+			index[ext] = name
+		}
 	}
-	return LanguageRegistry[name].Tier
-}
+	return index
+})
 
 // IsSupportedLanguage reports whether filename has a supported grammar parser.
 func IsSupportedLanguage(filename string) bool {
 	return GetLanguageForFile(filename) != nil
 }
 
-// GetLanguageForFile returns the Tree-Sitter language grammar for filename,
-// or nil if unsupported.
+// GetLanguageForFile returns the Tree-Sitter language grammar for filename, or nil if unsupported.
 func GetLanguageForFile(filename string) *sitter.Language {
 	name := GetLanguageName(filename)
 	switch name {
@@ -215,14 +206,13 @@ func GetLanguageForFile(filename string) *sitter.Language {
 }
 
 // ParseAndCheckSyntax parses source using the grammar for filename.
-// If the language is supported and has syntax errors, an error is returned.
-// If the language is unsupported, it returns nil (fallback to text).
 func ParseAndCheckSyntax(filename string, source []byte) error {
 	lang := GetLanguageForFile(filename)
 	if lang == nil {
 		return nil
 	}
 	p := sitter.NewParser()
+	defer p.Close()
 	p.SetLanguage(lang)
 	tree, err := p.ParseCtx(context.Background(), nil, NormalizeUTF8(source))
 	if err != nil {
@@ -231,6 +221,7 @@ func ParseAndCheckSyntax(filename string, source []byte) error {
 	if tree == nil {
 		return fmt.Errorf("failed to parse syntax for %s", filename)
 	}
+	defer tree.Close()
 	root := tree.RootNode()
 	if root != nil && root.HasError() {
 		return fmt.Errorf("syntax error in %s", filename)
@@ -244,12 +235,8 @@ func HashSource(source []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ParseAndExtract parses source using the grammar for filename, running file-size
-// and binary safeguards first. It populates elements, scopes, signatures, imports,
-// calls, and diagnostics.
-//
-// For unsupported files, it returns an ASTContext with Language: "unsupported"
-// and a diagnostic indicating text fallback, with a nil error.
+// ParseAndExtract parses source using the grammar for filename, running file-size and binary safeguards
+// first.
 func ParseAndExtract(filename string, source []byte) (ASTContext, error) {
 	contentHash := HashSource(source)
 	if len(source) > fileutil.MaxFileSize {
@@ -288,6 +275,7 @@ func ParseAndExtract(filename string, source []byte) (ASTContext, error) {
 
 	cleanSource := NormalizeUTF8(source)
 	p := sitter.NewParser()
+	defer p.Close()
 	p.SetLanguage(lang)
 	tree, err := p.ParseCtx(context.Background(), nil, cleanSource)
 	if err != nil {
@@ -321,90 +309,20 @@ func ParseAndExtract(filename string, source []byte) (ASTContext, error) {
 		ContentHash: contentHash,
 	}
 
-	ExtractDataForFile(tree.RootNode(), cleanSource, filename, &ctx)
-	collectDiagnostics(tree.RootNode(), cleanSource, &ctx.Diagnostics)
+	defer tree.Close()
+
+	text := string(cleanSource)
+	g, err := grammarFor(langName, lang)
+	if err != nil {
+		return ctx, err
+	}
+	extract := &extractor{source: text, lang: langName, out: &ctx}
+	extract.run(tree.RootNode(), g)
+	for _, elements := range [][]CodeElement{ctx.Functions, ctx.Variables, ctx.Imports} {
+		for i := range elements {
+			elements[i].File = filename
+		}
+	}
+	collectDiagnostics(tree.RootNode(), text, &ctx.Diagnostics)
 	return ctx, nil
-}
-
-// ExtractPatternIdentifiers extracts variable names from destructured patterns.
-func ExtractPatternIdentifiers(node *sitter.Node, sourceCode []byte, content string) []CodeElement {
-	var elems []CodeElement
-	for i := 0; i < int(node.ChildCount()); i++ {
-		child := node.Child(i)
-		switch child.Type() {
-		case "identifier", "shorthand_property_identifier_pattern":
-			elems = append(elems, CodeElement{
-				Name: child.Content(sourceCode), Kind: "Variable",
-				Line: int(child.StartPoint().Row) + 1, Content: content,
-			})
-		case "assignment_pattern":
-			if left := child.ChildByFieldName("left"); left != nil && left.Type() == "identifier" {
-				elems = append(elems, CodeElement{
-					Name: left.Content(sourceCode), Kind: "Variable",
-					Line: int(left.StartPoint().Row) + 1, Content: content,
-				})
-			}
-		case "array_pattern", "object_pattern":
-			elems = append(elems, ExtractPatternIdentifiers(child, sourceCode, content)...)
-		}
-	}
-	return elems
-}
-
-// IsFunctionLike reports whether a grammar node is a function or arrow expression.
-func IsFunctionLike(node *sitter.Node) bool {
-	if node == nil {
-		return false
-	}
-	t := node.Type()
-	return t == "arrow_function" || t == "function" || t == "function_expression"
-}
-
-// ExtractData extracts functions, classes, and variables from a parsed tree.
-func ExtractData(node *sitter.Node, sourceCode []byte, contextData *ASTContext) {
-	extractLanguageData(node, sourceCode, contextData, "", "", "")
-}
-
-// ExtractDataForFile extracts functions, classes, variables, and imports,
-// annotating File on every element.
-func ExtractDataForFile(node *sitter.Node, sourceCode []byte, file string, contextData *ASTContext) {
-	langName := GetLanguageName(file)
-	if contextData.Language == "" {
-		contextData.Language = langName
-		if langName != "" {
-			contextData.ParserName = "tree-sitter-" + langName
-			contextData.ParserVer = "1.0.0"
-		}
-	}
-	extractLanguageData(node, sourceCode, contextData, "", "", langName)
-	for i := range contextData.Functions {
-		contextData.Functions[i].File = file
-	}
-	for i := range contextData.Variables {
-		contextData.Variables[i].File = file
-	}
-	for i := range contextData.Imports {
-		contextData.Imports[i].File = file
-	}
-}
-
-func signatureOf(node *sitter.Node, sourceCode []byte) string {
-	if node == nil {
-		return ""
-	}
-	if params := node.ChildByFieldName("parameters"); params != nil {
-		return params.Content(sourceCode)
-	}
-	return ""
-}
-
-func joinScope(parent, name string) string {
-	switch {
-	case parent == "":
-		return name
-	case name == "":
-		return parent
-	default:
-		return parent + "." + name
-	}
 }

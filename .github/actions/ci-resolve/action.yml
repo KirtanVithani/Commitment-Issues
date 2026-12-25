@@ -4,11 +4,11 @@ author: 'Commitment Issues'
 
 inputs:
   provider:
-    description: 'AI provider: ollama | gemini | groq'
+    description: 'Model provider, such as gemini, openai, anthropic, groq or ollama. Run `ci ai` for the list'
     default: 'gemini'
     required: false
   api-key:
-    description: 'API key for hosted providers (Gemini/Groq)'
+    description: 'API key for hosted providers'
     required: false
   min-score:
     description: 'Minimum verification score (0-100) to auto-apply'

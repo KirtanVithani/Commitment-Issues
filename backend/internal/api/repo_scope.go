@@ -8,10 +8,6 @@ import (
 	"CommitIssues/internal/safeguard"
 )
 
-// registeredRepoRoots returns the distinct repository paths bound to this run
-// (metadata root plus any analyzed file repositories). When empty, handlers run
-// against arbitrary valid repositories (preserving standalone unit tests); when
-// non-empty, API routes must stay within these registered repositories.
 func registeredRepoRoots(run *runstate.Run) []string {
 	if run == nil {
 		return nil
@@ -37,10 +33,6 @@ func registeredRepoRoots(run *runstate.Run) []string {
 	return roots
 }
 
-// resolveRunRepo resolves an omitted or "." repository argument against the
-// active run's registered workspace so default frontend requests work when the
-// server was started against a repository path outside its current working
-// directory. Explicit non-dot paths are preserved verbatim for validation.
 func resolveRunRepo(run *runstate.Run, requested string) string {
 	if requested != "" && requested != "." {
 		return requested
@@ -56,8 +48,6 @@ func resolveRunRepo(run *runstate.Run, requested string) string {
 	return "."
 }
 
-// ensureRepoAllowed rejects requests targeting an arbitrary local filesystem
-// directory when the run already scopes to one or more registered repositories.
 func ensureRepoAllowed(w http.ResponseWriter, run *runstate.Run, targetRepo string) bool {
 	allowed := registeredRepoRoots(run)
 	if len(allowed) == 0 {

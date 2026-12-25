@@ -6,28 +6,16 @@ import (
 	"strings"
 )
 
-// ReplacementEdit is one exact-text replacement inside a larger block of
-// source. Old is the original text that must be located; New replaces it. Line
-// is a 1-based hint used to disambiguate Old when the same text occurs more
-// than once.
+// ReplacementEdit is one exact-text replacement inside a larger block of source.
 type ReplacementEdit struct {
 	Old  string
 	New  string
 	Line int
 }
 
-// ErrSplice is returned when one or more edits cannot be applied safely.
 var ErrSplice = fmt.Errorf("patch: replacement cannot be safely spliced")
 
-// SpliceReplacements applies every edit to original and returns the combined
-// result. It never guesses: when an edit's Old text cannot be located, or two
-// edits partially overlap, it returns an error instead of writing a partial
-// result.
-//
-// Fully nested edits are dropped rather than reported as overlaps: when one
-// AI replacement already covers an enclosing symbol (e.g. a function that
-// contains a colliding variable), the enclosing replacement is the complete
-// one and the nested edit is redundant.
+// SpliceReplacements applies every edit to original and returns the combined result.
 func SpliceReplacements(original string, edits []ReplacementEdit) (string, error) {
 	if len(edits) == 0 {
 		return original, nil
@@ -67,8 +55,6 @@ func SpliceReplacements(original string, edits []ReplacementEdit) (string, error
 		prev := kept[len(kept)-1]
 		if s.start < prev.end {
 			if s.end <= prev.end {
-				// Fully nested inside the previous replacement; the enclosing
-				// replacement supersedes it.
 				continue
 			}
 			return "", fmt.Errorf("%w: replacements overlap at byte %d", ErrSplice, s.start)
@@ -87,13 +73,6 @@ func SpliceReplacements(original string, edits []ReplacementEdit) (string, error
 	return b.String(), nil
 }
 
-// locateOccurrence returns the byte offset and the exact matched text of old
-// inside original. The line hint selects the occurrence whose 1-based start
-// line is closest to it; without a hint the first occurrence is used.
-//
-// A single trailing-newline mismatch is tolerated because parser node content
-// and conflict-region content often disagree about the final newline. CRLF
-// files are matched against a CRLF variant of the needle.
 func locateOccurrence(original, old string, lineHint int) (int, string) {
 	for _, needle := range needleVariants(original, old) {
 		if idx := closestOccurrence(original, needle, lineHint); idx >= 0 {

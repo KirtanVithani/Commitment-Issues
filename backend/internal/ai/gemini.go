@@ -12,25 +12,14 @@ import (
 	semantic "CommitIssues/internal/semantic"
 )
 
-func init() {
-	// Auto-register Gemini when this file is compiled
-	Register("gemini", newGeminiResolver)
-}
-
-// GeminiResolver resolves collisions through Google's Generative Language
-// API. The API key is passed via the x-goog-api-key header so that the key
-// can never leak into URLs or error messages.
+// GeminiResolver resolves collisions through Google's Generative Language API.
 type GeminiResolver struct {
-	APIKey string
-	Model  string
-	Client *http.Client
-	// BaseURL is the Generative Language API root; it defaults to the
-	// documented Google endpoint and is overridable via AI_BASE_URL.
-	BaseURL string
-	// MaxResponseSize bounds the accepted HTTP response body.
+	APIKey          string
+	Model           string
+	Client          *http.Client
+	BaseURL         string
 	MaxResponseSize int
-	// PayloadFormat selects TOON (default) or JSON for the user payload.
-	PayloadFormat string
+	PayloadFormat   string
 }
 
 func newGeminiResolver(cfg Config, client *http.Client) (Resolver, error) {
@@ -69,27 +58,21 @@ func (g *GeminiResolver) ResolveCollision(ctx context.Context, collision semanti
 
 	reqBody := map[string]any{
 		"systemInstruction": map[string]any{"parts": []map[string]string{{"text": systemPromptFor(format)}}},
-		// Gemini's v1beta endpoint rejects consecutive same-role turns, so the
-		// context and the collision payload are merged into ONE user content
-		// item under a single "contents" entry.
 		"contents": []map[string]any{
 			{"role": "user", "parts": []map[string]string{
 				{"text": wrapContextPrompt(promptCtx.Context)},
 				{"text": userPayload},
 			}},
 		},
-		"generationConfig": map[string]any{
-			"responseMimeType": "application/json",
-			"temperature":      0.0,
-		},
+		"generationConfig": map[string]any{"responseMimeType": "application/json"},
 	}
 
 	bodyBytes, marshalErr := json.Marshal(reqBody)
 	if marshalErr != nil {
 		return nil, NewError(CodeConfigInvalid, false, "failed to marshal Gemini request: %v", marshalErr)
 	}
-	// The key travels in a header, not the query string, so transport errors
-	// (url.Error embeds the URL) can never carry the credential.
+	// The key travels in a header, not the query string, so transport errors (url.Error embeds the URL) can
+	// never carry the credential.
 	endpointURL := g.BaseURL + "/models/" + url.PathEscape(g.Model) + ":generateContent"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -119,5 +102,9 @@ func (g *GeminiResolver) ResolveCollision(ctx context.Context, collision semanti
 		return nil, NewError(CodeEmptyResponse, false, "gemini returned empty response")
 	}
 
-	return parseJSONResponse(parsed.Candidates[0].Content.Parts[0].Text)
+	var text strings.Builder
+	for _, part := range parsed.Candidates[0].Content.Parts {
+		text.WriteString(part.Text)
+	}
+	return parseJSONResponse(text.String())
 }

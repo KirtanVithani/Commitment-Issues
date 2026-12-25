@@ -13,10 +13,6 @@ import (
 	"CommitIssues/internal/runstate"
 )
 
-// regionGroup collects every actionable suggestion that targets one conflict
-// region. Auto-applying one suggestion at a time silently deleted the other
-// collisions in the region; grouping them lets apply.Apply write the combined
-// replacement once.
 type regionGroup struct {
 	repoRoot    string
 	file        string
@@ -24,8 +20,6 @@ type regionGroup struct {
 	suggestions []runstate.Suggestion
 }
 
-// autoApplyGroups groups all actionable suggestions by region and returns them
-// in deterministic order (repo, file, region ID, then collision key).
 func autoApplyGroups(run *runstate.Run) []regionGroup {
 	groups := map[string]*regionGroup{}
 	order := []string{}
@@ -68,13 +62,6 @@ func autoApplyGroups(run *runstate.Run) []regionGroup {
 	return out
 }
 
-// applyRegionGroup approves each verified sibling suggestion's resolution (or
-// creates one if absent), then applies the region once through apply.Apply.
-// apply.Apply recombines every sibling's replacement into the single region
-// text before writing, so no collision is silently deleted.
-//
-// If any sibling is below threshold, failed, or unverified, the whole region
-// is left untouched and counted unresolved — never partially rewritten.
 func applyRegionGroup(
 	ctx context.Context,
 	run *runstate.Run,
@@ -175,8 +162,6 @@ func applyRegionGroup(
 		ExpectedContentHash: analysis.ContentHash,
 	}
 	if _, applyErr := apply.Apply(ctx, run, analysis, applyReq, nil); applyErr != nil {
-		// Already-applied means an earlier sibling in this same region was
-		// applied and its combined replacement already wrote every collision.
 		if strings.Contains(applyErr.Error(), resolutions.StatusApplied) ||
 			strings.Contains(applyErr.Error(), string(resolutions.CodeAlreadyApplied)) {
 			return true, 0, nil
@@ -186,7 +171,6 @@ func applyRegionGroup(
 	return true, 0, nil
 }
 
-// countFailedSuggestions counts AI suggestions whose generation failed.
 func countFailedSuggestions(run *runstate.Run) int {
 	count := 0
 	for _, sugg := range run.AllSuggestions() {
@@ -197,9 +181,6 @@ func countFailedSuggestions(run *runstate.Run) int {
 	return count
 }
 
-// countUngroupedUnresolved counts suggestions without a RegionID that still
-// require attention (manual review, below threshold, or failed) so --auto-apply
-// --exit-on-failure cannot report 0 unresolved when autoApplyGroups skips them.
 func countUngroupedUnresolved(run *runstate.Run) int {
 	count := 0
 	for _, sugg := range run.AllSuggestions() {

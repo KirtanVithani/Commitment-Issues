@@ -1,12 +1,4 @@
-// Package safeguard implements pre-apply safety checks mandated by Phase 4:
-//
-//   - Repository root canonicalization and identity verification.
-//   - File path validation (path traversal, Windows drive/path escapes).
-//   - Working-tree content and conflict-region context hash comparison.
-//   - Suggestion revision and resolution status verification.
-//
-// All functions return typed *SafeError values carrying a stable ErrorCode so
-// the API layer can return exact, machine-readable codes to the frontend.
+// Package safeguard checks repository, path, freshness and approval before anything is written.
 package safeguard
 
 import (
@@ -37,8 +29,6 @@ func safeErr(code resolutions.ErrorCode, format string, args ...interface{}) *Sa
 }
 
 // VerifyRepository canonicalizes repoRoot and verifies it is a real directory.
-// Returns CodeRepositoryMismatch when the path cannot be resolved or does not
-// exist.
 func VerifyRepository(repoRoot string) (string, error) {
 	if repoRoot == "" {
 		return "", safeErr(resolutions.CodeRepositoryMismatch, "repository root is empty")
@@ -60,9 +50,8 @@ func VerifyRepository(repoRoot string) (string, error) {
 	return abs, nil
 }
 
-// VerifyRepositoryIdentity checks that the stored repository root (from the
-// resolution) matches the current canonical root provided by the caller.
-// Returns CodeRepositoryMismatch on mismatch.
+// VerifyRepositoryIdentity checks that the stored repository root (from the resolution) matches the current
+// canonical root provided by the caller.
 func VerifyRepositoryIdentity(storedRoot, currentRoot string) error {
 	// Canonicalize both sides (resolving symlinks when present) for a fair comparison.
 	a, err := fileutil.ResolveCanonicalPath(storedRoot)
@@ -86,18 +75,7 @@ func VerifyRepositoryIdentity(storedRoot, currentRoot string) error {
 	return nil
 }
 
-// VerifyFilePath verifies that relFile is a safe, repository-relative path
-// that does not escape repoRoot. It rejects:
-//
-//   - Empty paths
-//   - Paths containing NUL bytes
-//   - Absolute paths (on all OSes)
-//   - Paths starting with ".." components (path traversal)
-//   - Windows drive letters (C:, D:, etc.) inside relative paths
-//   - Paths that after Join+Clean escape the repository root
-//
-// Returns the absolute file path on success. Returns CodePathEscape on any
-// violation.
+// VerifyFilePath verifies that relFile is a safe, repository-relative path that does not escape repoRoot.
 func VerifyFilePath(repoRoot, relFile string) (string, error) {
 	if relFile == "" {
 		return "", safeErr(resolutions.CodePathEscape, "file path is empty")
@@ -106,7 +84,6 @@ func VerifyFilePath(repoRoot, relFile string) (string, error) {
 		return "", safeErr(resolutions.CodePathEscape, "file path contains NUL byte")
 	}
 
-	// Reject absolute paths.
 	if filepath.IsAbs(relFile) {
 		return "", safeErr(resolutions.CodePathEscape,
 			"file path %q must be relative, not absolute", relFile)
@@ -120,14 +97,12 @@ func VerifyFilePath(repoRoot, relFile string) (string, error) {
 		}
 	}
 
-	// Reject paths that start with ".." after cleaning.
 	cleaned := filepath.Clean(relFile)
 	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", safeErr(resolutions.CodePathEscape,
 			"file path %q escapes the repository root via path traversal", relFile)
 	}
 
-	// Final safety net: confirm the joined path stays inside the repository.
 	absPath, err := fileutil.AbsFilePath(repoRoot, relFile)
 	if err != nil {
 		return "", safeErr(resolutions.CodePathEscape, "%v", err)
@@ -135,8 +110,6 @@ func VerifyFilePath(repoRoot, relFile string) (string, error) {
 	return absPath, nil
 }
 
-// looksLikeWindowsDrive returns true when s starts with a letter followed by
-// a colon, regardless of the current OS.
 func looksLikeWindowsDrive(s string) bool {
 	if len(s) < 2 {
 		return false
@@ -147,24 +120,12 @@ func looksLikeWindowsDrive(s string) bool {
 
 // WorkingTreeCheck is the result of a working-tree verification pass.
 type WorkingTreeCheck struct {
-	// CurrentData is the working-tree file bytes, already read.
 	CurrentData []byte
-	// CurrentHash is the SHA-256 hex hash of CurrentData.
 	CurrentHash string
-	// Regions are the conflict regions currently in the file.
-	Regions []git.ConflictRegion
+	Regions     []git.ConflictRegion
 }
 
-// VerifyWorkingTree re-reads the working-tree file and verifies it against the
-// stored analysis snapshot. It checks:
-//
-//  1. The file exists and is readable.
-//  2. The current content hash matches the stored analysis ContentHash.
-//  3. The selected region still exists (by RegionID = fmt.Sprintf("%d", idx)).
-//  4. The region context hash still matches the stored RegionContextHashes entry.
-//
-// Returns CodeStaleFile when any check fails. A successful return means the
-// patch builder can proceed with the returned WorkingTreeCheck.
+// VerifyWorkingTree re-reads the working-tree file and verifies it against the stored analysis snapshot.
 func VerifyWorkingTree(absPath string, analysis promptcontext.FileAnalysis, regionID string) (WorkingTreeCheck, error) {
 	data, err := os.ReadFile(absPath)
 	if err != nil {
@@ -173,19 +134,16 @@ func VerifyWorkingTree(absPath string, analysis promptcontext.FileAnalysis, regi
 	}
 	currentHash := fileutil.HashContent(data)
 
-	// 2. Content hash check.
 	if analysis.ContentHash != "" && currentHash != analysis.ContentHash {
 		return WorkingTreeCheck{}, safeErr(resolutions.CodeStaleFile,
 			"file %s changed since analysis (expected hash %s, got %s)",
 			absPath, analysis.ContentHash, currentHash)
 	}
 
-	// 3. Re-parse regions from the current content.
 	content := string(data)
 	parsed := git.ParseConflictRegions(content)
 	regions := parsed.Regions
 
-	// Verify the selected region still exists.
 	found := false
 	for _, r := range regions {
 		if fmt.Sprintf("%d", r.Index) == regionID {
@@ -198,13 +156,11 @@ func VerifyWorkingTree(absPath string, analysis promptcontext.FileAnalysis, regi
 			"conflict region %s no longer exists in %s", regionID, absPath)
 	}
 
-	// 4. Context hash check.
 	if storedCtxHash, ok := analysis.RegionContextHashes[regionID]; ok && storedCtxHash != "" {
 		allLines := strings.Split(content, "\n")
 		if len(allLines) > 0 && allLines[len(allLines)-1] == "" {
 			allLines = allLines[:len(allLines)-1]
 		}
-		// Locate the exact region for context hashing.
 		for _, r := range regions {
 			if fmt.Sprintf("%d", r.Index) == regionID {
 				currentCtxHash := fileutil.RegionContextHash(allLines, r)
@@ -224,9 +180,8 @@ func VerifyWorkingTree(absPath string, analysis promptcontext.FileAnalysis, regi
 	}, nil
 }
 
-// VerifyRevision checks that the resolution's stored suggestion revision
-// matches the current suggestion revision. Returns CodeApprovalExpired when
-// they differ (the suggestion was regenerated).
+// VerifyRevision checks that the resolution's stored suggestion revision matches the current suggestion
+// revision.
 func VerifyRevision(storedRevision, currentRevision int) error {
 	if storedRevision != currentRevision {
 		return safeErr(resolutions.CodeApprovalExpired,
@@ -236,8 +191,7 @@ func VerifyRevision(storedRevision, currentRevision int) error {
 	return nil
 }
 
-// VerifyApproval checks that the resolution carries an explicit, non-expired
-// approval. Returns CodeNotApproved or CodeApprovalExpired as appropriate.
+// VerifyApproval checks that the resolution carries an explicit, non-expired approval.
 func VerifyApproval(res resolutions.Resolution) error {
 	switch res.ApprovalStatus {
 	case resolutions.ApprovalApproved:
@@ -251,8 +205,7 @@ func VerifyApproval(res resolutions.Resolution) error {
 	}
 }
 
-// VerifyStatus checks that the resolution is in a state that permits the
-// requested operation. Returns CodeAlreadyApplied or CodeStaleFile as needed.
+// VerifyStatus checks that the resolution is in a state that permits the requested operation.
 func VerifyStatus(res resolutions.Resolution) error {
 	switch res.Status {
 	case resolutions.StatusApplied:

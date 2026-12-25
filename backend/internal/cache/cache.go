@@ -20,12 +20,9 @@ import (
 )
 
 const (
-	// DefaultMaxEntries is the default in-memory LRU entry limit.
-	DefaultMaxEntries = 10000
-	// DefaultMaxMemoryBytes is the default in-memory cache capacity (50 MB).
-	DefaultMaxMemoryBytes = 50 * 1024 * 1024
-	// DefaultMaxDiskBytes is the default on-disk cache capacity (100 MB).
-	DefaultMaxDiskBytes = 100 * 1024 * 1024
+	DefaultMaxEntries     = 10000
+	DefaultMaxMemoryBytes = 256 * 1024 * 1024
+	DefaultMaxDiskBytes   = 100 * 1024 * 1024
 )
 
 // Key uniquely identifies an immutable AST cache entry.
@@ -57,7 +54,6 @@ func (k Key) String() string {
 }
 
 // Entry is an immutable cached AST unit with extraction metadata and diagnostics.
-// Secrets, AI prompts, and transient run configurations are never stored here.
 type Entry struct {
 	Key         Key               `json:"key"`
 	AST         parser.ASTContext `json:"ast"`
@@ -129,11 +125,7 @@ type Cache interface {
 	GetOrParse(ctx context.Context, repoID, relPath string, source []byte) (parser.ASTContext, bool, error)
 	Invalidate(predicate func(key Key) bool) int
 	InvalidateFile(repoID, relPath string) int
-	// InvalidateDependents conservatively invalidates cached entries whose
-	// imports reference changedRelPath (dependents only, not the file itself).
 	InvalidateDependents(repoID, changedRelPath string) int
-	// InvalidateFileDependencyAware invalidates a changed file and every cached
-	// entry that imports it.
 	InvalidateFileDependencyAware(repoID, relPath string) int
 	Clear() error
 	Stats() Stats
@@ -158,12 +150,8 @@ type ASTCache struct {
 	stores      atomic.Int64
 	evictions   atomic.Int64
 	corruptions atomic.Int64
-	fileLocks   sync.Map // key string -> *sync.Mutex
+	fileLocks   sync.Map
 
-	// diskBytesEstimate is a conservative lower bound on the on-disk cache
-	// size, updated on every write. Crossing 1/4 of MaxDiskBytes triggers
-	// the authoritative scanDiskUsage pass; until then the O(entries)
-	// scan is skipped on the common write path.
 	diskBytesEstimate atomic.Int64
 }
 
@@ -195,10 +183,6 @@ func New(cfg Config) (*ASTCache, error) {
 		items:  make(map[string]*list.Element),
 		lru:    list.New(),
 	}
-	// One authoritative scan at startup: pre-existing directory contents are
-	// not reflected in the write-based estimate (it starts at 0), so the
-	// eviction pass must run unconditionally — bypassing the estimate fast
-	// path — before the fast path can be trusted on subsequent writes.
 	c.scanDiskUsage()
 	return c, nil
 }
@@ -218,11 +202,9 @@ func (c *ASTCache) getFileLock(keyHash string) *sync.Mutex {
 func (c *ASTCache) Get(key Key) (*Entry, bool) {
 	hashKey := key.HashKey()
 
-	// 1. Process-local memory cache lookup
 	c.mu.Lock()
 	if elem, found := c.items[hashKey]; found {
 		item := elem.Value.(*lruItem)
-		// Verify parser and schema version matches
 		if item.entry.Key.ParserVersion == key.ParserVersion &&
 			item.entry.Key.SchemaVersion == key.SchemaVersion {
 			c.lru.MoveToFront(elem)
@@ -231,17 +213,14 @@ func (c *ASTCache) Get(key Key) (*Entry, bool) {
 			c.mu.Unlock()
 			return cloned, true
 		}
-		// Expired / mismatched schema version in memory
 		c.removeElement(elem)
 	}
 	c.mu.Unlock()
 
-	// 2. Persistent disk cache lookup (if enabled)
 	if c.config.EnableDisk && c.config.DiskDir != "" {
 		entry, hit := c.readDiskEntry(key, hashKey)
 		if hit {
 			c.hits.Add(1)
-			// Promote to memory cache
 			c.mu.Lock()
 			c.putMemoryLocked(entry)
 			c.mu.Unlock()
@@ -271,13 +250,11 @@ func (c *ASTCache) Put(entry *Entry) error {
 		entry.CachedAt = time.Now().UTC()
 	}
 
-	// 1. Store into memory cache
 	c.mu.Lock()
 	c.putMemoryLocked(entry)
 	c.stores.Add(1)
 	c.mu.Unlock()
 
-	// 2. Store into persistent disk cache (if enabled)
 	if c.config.EnableDisk && c.config.DiskDir != "" {
 		if err := c.writeDiskEntry(entry); err != nil {
 			return err
@@ -305,7 +282,6 @@ func (c *ASTCache) putMemoryLocked(entry *Entry) {
 	c.items[hashKey] = elem
 	c.curMemory += entry.SizeBytes
 
-	// Evict entries exceeding bounds
 	for (len(c.items) > c.config.MaxEntries || (c.curMemory > c.config.MaxMemoryBytes && len(c.items) > 1)) && c.lru.Len() > 0 {
 		back := c.lru.Back()
 		if back == nil {
@@ -326,9 +302,7 @@ func (c *ASTCache) removeElement(elem *list.Element) {
 	}
 }
 
-// GetOrParse incrementally analyzes source code. If cached AST exists for the
-// file and content hash, it is reused immediately. Otherwise, ParseAndExtract is run,
-// and published atomically upon success without leaving partial entries on cancellation.
+// GetOrParse incrementally analyzes source code.
 func (c *ASTCache) GetOrParse(ctx context.Context, repoID, relPath string, source []byte) (parser.ASTContext, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -348,17 +322,14 @@ func (c *ASTCache) GetOrParse(ctx context.Context, repoID, relPath string, sourc
 		SchemaVersion: c.config.SchemaVersion,
 	}
 
-	// 1. Cache hit
 	if entry, found := c.Get(key); found {
 		return entry.AST, true, nil
 	}
 
-	// Cancellation check prior to parser invocation
 	if err := ctx.Err(); err != nil {
 		return parser.ASTContext{}, false, err
 	}
 
-	// 2. Incremental reparse
 	astCtx, parseErr := parser.ParseAndExtract(relPath, source)
 	if parseErr != nil && !errors.Is(parseErr, parser.ErrFileTooLarge) && !errors.Is(parseErr, parser.ErrBinaryFile) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -366,12 +337,10 @@ func (c *ASTCache) GetOrParse(ctx context.Context, repoID, relPath string, sourc
 		}
 	}
 
-	// Guarantee: cancellation does NOT leave partial entries in cache
 	if err := ctx.Err(); err != nil {
 		return parser.ASTContext{}, false, err
 	}
 
-	// 3. Atomic publication upon completion
 	if parseErr == nil || errors.Is(parseErr, parser.ErrFileTooLarge) || errors.Is(parseErr, parser.ErrBinaryFile) {
 		entry := &Entry{
 			Key:         key,
@@ -399,7 +368,6 @@ func (c *ASTCache) Invalidate(predicate func(key Key) bool) int {
 			c.curMemory -= item.entry.SizeBytes
 			count++
 
-			// Remove from disk if enabled
 			if c.config.EnableDisk && c.config.DiskDir != "" {
 				filePath := filepath.Join(c.config.DiskDir, item.key+".json")
 				_ = os.Remove(filePath)
@@ -507,7 +475,6 @@ func (c *ASTCache) readDiskEntry(key Key, hashKey string) (*Entry, bool) {
 		return nil, false
 	}
 
-	// Verify schema and parser versioning
 	if payload.Entry.Key.SchemaVersion != key.SchemaVersion ||
 		payload.Entry.Key.ParserVersion != key.ParserVersion {
 		_ = os.Remove(filePath)
@@ -535,10 +502,7 @@ func (c *ASTCache) writeDiskEntry(entry *Entry) error {
 		return fmt.Errorf("failed to marshal disk entry: %w", err)
 	}
 
-	// Atomic write via temporary file. On Windows os.Rename cannot replace an
-	// existing file, so the target is moved aside first and restored if the
-	// rename fails — otherwise a failed rename would permanently lose the
-	// previously cached entry (a recoverable cache miss, but still data loss).
+	// Atomic write via temporary file.
 	tempFile := filepath.Join(c.config.DiskDir, fmt.Sprintf("%s.%d.tmp", hashKey, time.Now().UnixNano()))
 	if err := os.WriteFile(tempFile, data, 0644); err != nil {
 		return fmt.Errorf("failed to write temp disk cache file: %w", err)
@@ -552,26 +516,18 @@ func (c *ASTCache) writeDiskEntry(entry *Entry) error {
 			return fmt.Errorf("failed to atomically commit disk cache file: %w", renameErr)
 		}
 		if retryErr := os.Rename(tempFile, targetFile); retryErr != nil {
-			_ = os.Rename(backup, targetFile) // restore the previous entry
+			_ = os.Rename(backup, targetFile)
 			_ = os.Remove(tempFile)
 			return fmt.Errorf("failed to atomically commit disk cache file: %w", retryErr)
 		}
 		_ = os.Remove(backup)
 	}
 
-	// Enforce disk size limit and evict oldest if needed
 	c.diskBytesEstimate.Add(int64(len(data)))
 	c.enforceDiskLimits()
 	return nil
 }
 
-// enforceDiskLimits enforces the on-disk size limit on the write path.
-//
-// Fast path: while the size estimate of written payloads stays well under
-// the limit, writes cannot have pushed the directory over MaxDiskBytes, so
-// the O(entries) directory scan is skipped on the common write path. The
-// scan runs once the estimate crosses the threshold (or after any eviction
-// pass resets the estimate to 0, keeping scans rare).
 func (c *ASTCache) enforceDiskLimits() {
 	if c.diskBytesEstimate.Load() <= c.config.MaxDiskBytes/4 {
 		return
@@ -579,12 +535,6 @@ func (c *ASTCache) enforceDiskLimits() {
 	c.scanDiskUsage()
 }
 
-// scanDiskUsage is the authoritative eviction pass: it measures the actual
-// on-disk cache size and removes the oldest entries until the cache fits
-// within 80% of MaxDiskBytes. New() calls it directly because the
-// write-based estimate starts at 0 and cannot account for pre-existing
-// directory contents; enforceDiskLimits calls it once the estimate crosses
-// the fast-path threshold.
 func (c *ASTCache) scanDiskUsage() {
 	if c.config.MaxDiskBytes <= 0 || c.config.DiskDir == "" {
 		return
@@ -624,7 +574,6 @@ func (c *ASTCache) scanDiskUsage() {
 		return
 	}
 
-	// Sort oldest first for eviction
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].modTime.Before(files[j].modTime)
 	})
@@ -640,8 +589,6 @@ func (c *ASTCache) scanDiskUsage() {
 		}
 	}
 
-	// Reset the estimate after a full authoritative scan so the fast path
-	// resumes and the next scan waits for another full batch of writes.
 	c.diskBytesEstimate.Store(0)
 }
 
@@ -661,7 +608,7 @@ func computePayloadChecksum(entry *Entry) string {
 }
 
 func estimateEntrySize(entry *Entry) int64 {
-	size := int64(128) // base struct overhead
+	size := int64(128)
 	size += int64(len(entry.Key.RepoID) + len(entry.Key.ContentHash) + len(entry.Key.RelPath))
 	size += int64(len(entry.AST.Language) + len(entry.AST.ParserName) + len(entry.AST.ParserVer))
 

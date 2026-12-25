@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 
 export interface CIConfig {
   binaryPath: string;
-  provider: 'ollama' | 'gemini' | 'groq';
+  provider: string;
   model: string;
   minVerificationScore: number;
   autoApplyAboveThreshold: boolean;
@@ -14,7 +14,7 @@ export function getConfig(): CIConfig {
   const cfg = vscode.workspace.getConfiguration('commitmentIssues');
   return {
     binaryPath: cfg.get<string>('binaryPath', ''),
-    provider: cfg.get<'ollama' | 'gemini' | 'groq'>('provider', 'ollama'),
+    provider: cfg.get<string>('provider', ''),
     model: cfg.get<string>('model', ''),
     minVerificationScore: cfg.get<number>('minVerificationScore', 80),
     autoApplyAboveThreshold: cfg.get<boolean>('autoApplyAboveThreshold', false),

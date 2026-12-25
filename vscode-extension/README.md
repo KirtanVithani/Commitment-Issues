@@ -2,7 +2,7 @@
 
 AI-powered Git merge conflict resolution using AST-aware semantic analysis.
 
-**Local-first:** works with Ollama (default, free), Gemini, or Groq. No data leaves your machine when using Ollama.
+Use a local model (Ollama, LM Studio, llama.cpp, vLLM) and nothing leaves your machine, or bring an API key for a hosted one.
 
 ## Requirements
 
@@ -28,7 +28,7 @@ make build
 | Setting | Default | Description |
 |---|---|---|
 | `commitmentIssues.binaryPath` | `""` | Path to `commitment-issues` binary (auto-detects from PATH if empty) |
-| `commitmentIssues.provider` | `"ollama"` | AI provider (`ollama`, `gemini`, `groq`) |
+| `commitmentIssues.provider` | `""` | Provider id from `ci ai`; empty uses your saved choice |
 | `commitmentIssues.model` | `""` | Model name override |
 | `commitmentIssues.minVerificationScore` | `80` | Score threshold (0-100) used when `autoApplyAboveThreshold` is enabled |
 | `commitmentIssues.autoApplyAboveThreshold` | `false` | Apply automatically without prompting when score meets `minVerificationScore` |

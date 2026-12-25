@@ -8,8 +8,6 @@ import (
 	"CommitIssues/internal/fileutil"
 )
 
-// readmeCandidates is the deterministic discovery order for repository READMEs.
-// First match wins; the search is case-sensitive on case-sensitive file systems.
 var readmeCandidates = []string{
 	"README.md",
 	"readme.md",
@@ -18,12 +16,8 @@ var readmeCandidates = []string{
 	"README",
 }
 
-// LoadReadmeContext discovers the repository README, normalizes CRLF to LF,
-// and truncates at a line boundary so the excerpt never exceeds maxBytes.
-// Missing README is not an error — callers receive empty strings and nil.
-//
-// The function is deterministic: given the same repoRoot and maxBytes it always
-// returns the same excerpt. No subdirectory READMEs are considered.
+// LoadReadmeContext discovers the repository README, normalizes CRLF to LF, and truncates at a line
+// boundary so the excerpt never exceeds maxBytes.
 func LoadReadmeContext(repoRoot string, maxBytes int) (excerpt, source string, err error) {
 	if maxBytes <= 0 {
 		return "", "", nil
@@ -50,8 +44,7 @@ func LoadReadmeContext(repoRoot string, maxBytes int) (excerpt, source string, e
 			return text, candidate, nil
 		}
 
-		// Truncate at the last newline boundary within maxBytes so we never
-		// cut in the middle of a line.
+		// Truncate at the last newline boundary within maxBytes so we never cut in the middle of a line.
 		cut := text[:maxBytes]
 		if idx := strings.LastIndexByte(cut, '\n'); idx >= 0 {
 			cut = cut[:idx+1]

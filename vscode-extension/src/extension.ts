@@ -17,7 +17,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   statusBar.showIdle();
 
-  // Register: Resolve Conflict in Current File
   context.subscriptions.push(
     vscode.commands.registerCommand('commitmentIssues.resolveConflict', async () => {
       const editor = vscode.window.activeTextEditor;
@@ -55,9 +54,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 `✓ Conflict resolved (verification score: ${result.score}/100)`
               );
               statusBar?.showIdle();
-              // The resolution was written to disk. Focus the target document
-              // (so an open ci-proposed diff tab is not targeted) and reload
-              // from disk, warning first if the buffer has unsaved edits.
               const promptMsg = doc.isDirty
                 ? 'CI: Resolution written to disk, but the editor has unsaved edits. Discard local edits and reload from disk?'
                 : 'CI: Resolution written to disk. Reload the editor to see the merged file?';
@@ -78,7 +74,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           if (getConfig().autoApplyAboveThreshold && result.score >= threshold) {
             await applyResolved();
           } else {
-            // Show diff and require explicit user confirmation before writing to disk.
             await showResolutionDiff(doc.uri, result.proposedContent, result.score);
             const prompt =
               result.score >= threshold
@@ -98,7 +93,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  // Register: Preview Merge Risk
   context.subscriptions.push(
     vscode.commands.registerCommand('commitmentIssues.previewMergeRisk', async () => {
       const ours = await vscode.window.showInputBox({
@@ -155,7 +149,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  // Register: Restart Server
   context.subscriptions.push(
     vscode.commands.registerCommand('commitmentIssues.restartServer', async () => {
       if (server) {
@@ -166,7 +159,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  // Auto-detect conflicts in opened documents
   if (getConfig().autoDetectConflicts) {
     context.subscriptions.push(
       vscode.workspace.onDidOpenTextDocument((doc) => {
@@ -184,7 +176,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       })
     );
 
-    // Check already open documents
     vscode.workspace.textDocuments.forEach(doc => {
       if (doc.uri.scheme === 'file' && ConflictProvider.hasConflictMarkers(doc)) {
         statusBar?.showConflictDetected(doc.uri.fsPath);
@@ -192,7 +183,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
   }
 
-  // Start the CI server
   await server.start();
 
   context.subscriptions.push({

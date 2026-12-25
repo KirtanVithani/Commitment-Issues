@@ -1,7 +1,7 @@
 {
   "name": "commitment-issues",
   "displayName": "Commitment Issues",
-  "description": "AI-powered Git merge conflict resolution using AST-aware semantic analysis. Local-first, works with Ollama, Gemini, or Groq.",
+  "description": "AI-powered Git merge conflict resolution using AST-aware semantic analysis. Works with local models or your own API key.",
   "version": "0.1.0",
   "publisher": "devlup-labs",
   "engines": {
@@ -83,14 +83,14 @@
         },
         "commitmentIssues.provider": {
           "type": "string",
-          "enum": ["ollama", "gemini", "groq"],
-          "default": "ollama",
-          "description": "AI provider for conflict resolution."
+          "enum": ["", "ollama", "lmstudio", "llamacpp", "vllm", "custom", "openai", "anthropic", "gemini", "groq", "openrouter", "mistral", "deepseek"],
+          "default": "",
+          "description": "Local or hosted model provider. Leave empty to use the one saved with `ci ai use` or in the web app."
         },
         "commitmentIssues.model": {
           "type": "string",
           "default": "",
-          "description": "AI model name. Leave empty to use provider default (qwen2.5-coder:7b for Ollama)."
+          "description": "AI model name. Leave empty to use the saved model."
         },
         "commitmentIssues.minVerificationScore": {
           "type": "number",

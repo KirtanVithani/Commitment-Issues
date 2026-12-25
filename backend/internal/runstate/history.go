@@ -13,13 +13,10 @@ import (
 )
 
 // RunHistory is the read model for one analyzed repository inside one run.
-// It is deterministic, isolated between runs and repositories, and carries
-// no secrets.
 type RunHistory struct {
-	RunID      string    `json:"runId"`
-	Repository string    `json:"repository"`
-	StartedAt  time.Time `json:"startedAt"`
-	// CompletedAt is zero while the run/repository is still in progress.
+	RunID       string    `json:"runId"`
+	Repository  string    `json:"repository"`
+	StartedAt   time.Time `json:"startedAt"`
 	CompletedAt time.Time `json:"completedAt,omitempty"`
 
 	FilesAnalyzed  int      `json:"filesAnalyzed"`
@@ -40,29 +37,19 @@ func (h RunHistory) Key() string {
 	return FileKey(h.RunID, h.Repository)
 }
 
-// History is a bounded in-memory run history. It is owned by the process
-// component that creates it (the API server) rather than by any package
-// global, so it introduces no package-level mutable state. Storage is
-// Phase-2-scoped: database persistence is explicitly out of scope.
+// History is a bounded in-memory run history.
 type History struct {
-	mu      sync.Mutex
-	entries map[string]RunHistory
-	max     int
-	// persistPath, when non-empty, is the opt-in JSON file the history is
-	// loaded from and written to. Empty means purely in-memory.
+	mu          sync.Mutex
+	entries     map[string]RunHistory
+	max         int
 	persistPath string
 }
 
-// DefaultHistoryLimit bounds the in-memory history.
 const DefaultHistoryLimit = 100
 
-// EnvHistoryPersistPath opts into durable history. When set to a file path,
-// history is loaded on startup and persisted on every mutation. Unset means
-// history stays in-memory only.
 const EnvHistoryPersistPath = "HISTORY_PERSIST_PATH"
 
-// NewHistory creates a bounded history store. A non-positive limit falls
-// back to DefaultHistoryLimit.
+// NewHistory creates a bounded history store.
 func NewHistory(max int) *History {
 	if max <= 0 {
 		max = DefaultHistoryLimit
@@ -70,15 +57,12 @@ func NewHistory(max int) *History {
 	return &History{entries: make(map[string]RunHistory), max: max}
 }
 
-// NewHistoryFromEnv creates a history store, enabling durable history only when
-// HISTORY_PERSIST_PATH is set (explicit opt-in). Existing entries are loaded
-// from that file; a missing or corrupt file degrades gracefully to empty.
+// NewHistoryFromEnv creates a history store, enabling durable history only when HISTORY_PERSIST_PATH is set
+// (explicit opt-in).
 func NewHistoryFromEnv(max int) *History {
 	return newPersistentHistory(max, strings.TrimSpace(os.Getenv(EnvHistoryPersistPath)))
 }
 
-// newPersistentHistory builds a bounded history that persists to path. An empty
-// path yields an in-memory-only store.
 func newPersistentHistory(max int, path string) *History {
 	h := NewHistory(max)
 	if path == "" {
@@ -104,9 +88,7 @@ func newPersistentHistory(max int, path string) *History {
 	return h
 }
 
-// persistLocked writes the current history to disk atomically. It must be
-// called with h.mu held. Errors are intentionally swallowed: durable history is
-// a best-effort convenience and must never fail a live run.
+// persistLocked writes the current history to disk atomically.
 func (h *History) persistLocked() {
 	if h.persistPath == "" {
 		return
@@ -127,7 +109,6 @@ func (h *History) persistLocked() {
 	_ = fileutil.AtomicWrite(h.persistPath, data, 0o600)
 }
 
-// evictLocked trims the store down to its bound. Must be called with h.mu held.
 func (h *History) evictLocked() {
 	if len(h.entries) <= h.max {
 		return
@@ -148,9 +129,7 @@ func (h *History) evictLocked() {
 	}
 }
 
-// Record upserts a history entry. When the store is full, the entry with the
-// oldest completion (falling back to start) time is evicted; the entry being
-// upserted always survives its own eviction window.
+// Record upserts a history entry.
 func (h *History) Record(entry RunHistory) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -166,26 +145,7 @@ func evictTime(e RunHistory) time.Time {
 	return e.StartedAt
 }
 
-// UpdateSuggestions merges suggestion counters into the entry for
-// runID+repository. Missing entries are ignored (the caller records the base
-// entry first), so suggestion generation never fabricates run history.
-func (h *History) UpdateSuggestions(runID, repository string, succeeded, failed, belowThreshold int) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	entry, ok := h.entries[FileKey(runID, repository)]
-	if !ok {
-		return
-	}
-	entry.Succeeded = succeeded
-	entry.Failed = failed
-	entry.BelowThreshold = belowThreshold
-	h.entries[FileKey(runID, repository)] = entry
-	h.persistLocked()
-}
-
-// Merge applies fn to the entry for runID+repository under the history lock
-// (an atomic read-modify-write). It reports false when no base entry exists,
-// in which case fn is not invoked and nothing is fabricated.
+// Merge applies fn to the entry for runID+repository under the history lock (an atomic read-modify-write).
 func (h *History) Merge(runID, repository string, fn func(*RunHistory)) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -200,8 +160,8 @@ func (h *History) Merge(runID, repository string, fn func(*RunHistory)) bool {
 	return true
 }
 
-// List returns every entry sorted deterministically: completion time (zero
-// first, i.e. in-progress runs last), then run ID, then repository.
+// List returns every entry sorted deterministically: completion time (zero first, i.e. in-progress runs
+// last), then run ID, then repository.
 func (h *History) List() []RunHistory {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -222,11 +182,4 @@ func (h *History) List() []RunHistory {
 		return a.Repository < b.Repository
 	})
 	return out
-}
-
-// Len returns the number of stored entries (test convenience).
-func (h *History) Len() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.entries)
 }

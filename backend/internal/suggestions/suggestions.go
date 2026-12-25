@@ -1,20 +1,4 @@
-// Package suggestions generates and stores run-scoped AI resolution
-// suggestions.
-//
-// Phase 2 guarantees implemented here:
-//
-//   - provider/model come exclusively from the shared ai.Config (never
-//     hard-coded); the selected provider and model are visible in logs and
-//     in every returned suggestion's metadata,
-//   - every AI call is request-scoped: ctx cancellation/timeout is honored
-//     and never replaced with context.Background(),
-//   - AI concurrency is bounded and never holds locks during network calls,
-//   - collision ordering is deterministic regardless of worker completion,
-//   - successful suggestions are preserved when other collisions fail
-//     (structured partial-failure reporting),
-//   - duplicate requests for the same run/repository/file/collision identity
-//     are prevented,
-//   - suggestions live only in runstate.Run, keyed per collision.
+// Package suggestions generates and stores run-scoped AI resolution suggestions.
 package suggestions
 
 import (
@@ -38,8 +22,6 @@ import (
 	verification "CommitIssues/internal/verification"
 )
 
-// DefaultMaxConcurrency bounds concurrent AI requests when the caller does
-// not configure a limit.
 const DefaultMaxConcurrency = 4
 
 // Meta summarizes one generation pass for API response metadata.
@@ -73,15 +55,11 @@ type Result struct {
 	Meta        Meta
 }
 
-// Generator produces run-scoped suggestions for a run's analyses. It is
-// stateless: all mutable state lives in the supplied runstate.Run.
+// Generator produces run-scoped suggestions for a run's analyses.
 type Generator struct {
-	// Cfg is the shared AI configuration (flags > env > provider defaults).
-	Cfg ai.Config
-	// MaxConcurrency bounds concurrent AI requests; <=0 uses the default.
+	Cfg            ai.Config
 	MaxConcurrency int
-	// History optionally receives suggestion counters per run+repository.
-	History *runstate.History
+	History        *runstate.History
 }
 
 func (g *Generator) limit() int {
@@ -91,17 +69,11 @@ func (g *Generator) limit() int {
 	return DefaultMaxConcurrency
 }
 
-// GenerateForFile generates (or reuses) suggestions for every collision in
-// one analyzed file. The file is matched deterministically across
-// repositories, exactly like the public API lookup.
+// GenerateForFile generates (or reuses) suggestions for every collision in one analyzed file.
 func (g *Generator) GenerateForFile(ctx context.Context, run *runstate.Run, repoRoot, file string) (Result, error) {
 	if run == nil {
 		return Result{}, errors.New("no analysis available to generate suggestions")
 	}
-	// With an explicit repository, look the analysis up exactly so identical
-	// relative paths in different repositories stay isolated. Without one,
-	// fall back to the deterministic first match (the documented file-only
-	// API lookup behaviour).
 	var (
 		analysis promptcontext.FileAnalysis
 		ok       bool
@@ -121,9 +93,8 @@ func (g *Generator) GenerateForFile(ctx context.Context, run *runstate.Run, repo
 	return g.generate(ctx, run, []promptcontext.FileAnalysis{analysis}, repoRoot, file)
 }
 
-// GenerateForRun generates (or reuses) suggestions for every collision in
-// every analysis of the run, preserving deterministic (repository, file,
-// collision) ordering.
+// GenerateForRun generates (or reuses) suggestions for every collision in every analysis of the run,
+// preserving deterministic (repository, file, collision) ordering.
 func (g *Generator) GenerateForRun(ctx context.Context, run *runstate.Run) (Result, error) {
 	if run == nil {
 		return Result{}, errors.New("no analysis available to generate suggestions")
@@ -135,11 +106,9 @@ func (g *Generator) GenerateForRun(ctx context.Context, run *runstate.Run) (Resu
 	return g.generate(ctx, run, analyses, "", "")
 }
 
-// generate is the shared bounded-concurrency engine.
 func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []promptcontext.FileAnalysis, singleRepo, singleFile string) (Result, error) {
 	meta := Meta{Provider: g.Cfg.Provider, Model: g.Cfg.Model, RunID: run.ID, Config: g.Cfg.Sanitized()}
 
-	// 1. Health check before any generation: typed, actionable, no secrets.
 	resolver, err := ai.GetResolver(g.Cfg)
 	if err != nil {
 		meta.Err = ai.AsError(err)
@@ -150,7 +119,6 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 		return Result{Meta: meta}, err
 	}
 
-	// 2. Build the deterministic work plan and reuse stored successes.
 	type task struct {
 		analysis  promptcontext.FileAnalysis
 		collision semantic.DiffItem
@@ -172,19 +140,17 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 		}
 	}
 
-	// 3. Generate concurrently (bounded), preserving deterministic order.
 	results := make([]runstate.Suggestion, len(tasks))
 	var (
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, g.limit())
-		mu  sync.Mutex // guards meta counters only; never held during I/O
+		mu  sync.Mutex
 	)
 	for i := range tasks {
 		wg.Add(1)
 		go func(idx int, t task) {
 			defer wg.Done()
 
-			// Bounded concurrency: acquire the slot or abandon on cancel.
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
@@ -192,7 +158,6 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 			}
 			defer func() { <-sem }()
 
-			// Duplicate-request prevention per run/repo/file/collision.
 			sugKey := runstate.SuggestionKey(t.analysis.Repository, t.analysis.File, t.key)
 			if !run.TryBeginSuggestion(sugKey) {
 				mu.Lock()
@@ -202,7 +167,6 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 			}
 			defer run.EndSuggestion(sugKey)
 
-			// Another request may have completed this collision meanwhile.
 			if stored, ok := reusableSuggestion(run, t.analysis, t.key); ok {
 				results[idx] = stored
 				mu.Lock()
@@ -238,7 +202,6 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 	}
 	wg.Wait()
 
-	// 4. Deterministic assembly: reused + generated, sorted by collision key.
 	out := append([]runstate.Suggestion(nil), reusable...)
 	for _, item := range results {
 		if item.ID != "" || item.Status == runstate.StatusFailed || item.Resolution.Explanation != "" {
@@ -246,7 +209,6 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 		}
 	}
 	if singleFile != "" {
-		// File-scoped responses only contain that file's suggestions.
 		filtered := out[:0:0]
 		for _, item := range out {
 			if item.File == singleFile && (singleRepo == "" || item.Repository == singleRepo) {
@@ -267,7 +229,6 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 
 	meta.Failures = sortedFailures(meta.Failures)
 
-	// 5. Record suggestion counters in run history (when wired).
 	if g.History != nil {
 		g.recordHistory(ctx, run, analyses, meta)
 	}
@@ -275,9 +236,6 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 	return Result{Suggestions: out, Meta: meta}, nil
 }
 
-// resolveOne performs one validated, retried AI resolution and wraps the
-// outcome in a metadata-complete Suggestion. It never panics, never blocks
-// on locks, and always records a status.
 func (g *Generator) resolveOne(ctx context.Context, run *runstate.Run, resolver ai.Resolver, analysis promptcontext.FileAnalysis, collision semantic.DiffItem, key string) runstate.Suggestion {
 	started := time.Now().UTC()
 	revision := 1
@@ -288,7 +246,6 @@ func (g *Generator) resolveOne(ctx context.Context, run *runstate.Run, resolver 
 			} else {
 				revision = 2
 			}
-			// When regenerated: invalidate previous approvals, mark existing previews stale
 			if priorRes, found := run.FindResolutionBySuggestion(prior.ID); found {
 				if priorRes.Status != resolutions.StatusApplied && priorRes.Status != resolutions.StatusReverted {
 					prevStatus := priorRes.Status
@@ -347,10 +304,6 @@ func (g *Generator) resolveOne(ctx context.Context, run *runstate.Run, resolver 
 	item.Resolution = *res
 	item.Status = runstate.StatusComplete
 
-	// Local deterministic verification replaces the (deprecated) AI
-	// self-reported confidence gating per docs/design_decisions.md.
-	// Splice the replacement into the working-tree file when available so
-	// Tree-sitter parses complete code rather than an isolated fragment.
 	fullProposed := res.SuggestedCode
 	if hasRegion && analysis.Repository != "" && analysis.File != "" {
 		absPath := filepath.Join(analysis.Repository, filepath.FromSlash(analysis.File))
@@ -404,9 +357,6 @@ func (g *Generator) resolveOne(ctx context.Context, run *runstate.Run, resolver 
 	return item
 }
 
-// reusableSuggestion returns the stored suggestion for key when it completed
-// previously and its linked resolution has not gone stale or mismatched the
-// current analysis content hash.
 func reusableSuggestion(run *runstate.Run, analysis promptcontext.FileAnalysis, key string) (runstate.Suggestion, bool) {
 	if run == nil {
 		return runstate.Suggestion{}, false
@@ -441,9 +391,6 @@ func reusableSuggestion(run *runstate.Run, analysis promptcontext.FileAnalysis, 
 	return stored, true
 }
 
-// recordHistory merges suggestion counters into the run history entries of
-// every repository touched by this generation pass. Timeout/cancellation of
-// the parent request is recorded per repository.
 func (g *Generator) recordHistory(ctx context.Context, run *runstate.Run, analyses []promptcontext.FileAnalysis, meta Meta) {
 	var timedOut, cancelled bool
 	switch {
@@ -495,7 +442,6 @@ func (g *Generator) recordHistory(ctx context.Context, run *runstate.Run, analys
 	}
 }
 
-// countCollisions counts collisions across every analyzed file of a repo.
 func countCollisions(run *runstate.Run, repoRoot string) int {
 	total := 0
 	for _, analysis := range run.AllAnalyses() {
@@ -506,7 +452,6 @@ func countCollisions(run *runstate.Run, repoRoot string) int {
 	return total
 }
 
-// repoSuggestions aggregates stored suggestions for every file of a repo.
 func repoSuggestions(run *runstate.Run, repoRoot string) []runstate.Suggestion {
 	var out []runstate.Suggestion
 	for _, analysis := range run.AllAnalyses() {
@@ -520,9 +465,6 @@ func repoSuggestions(run *runstate.Run, repoRoot string) []runstate.Suggestion {
 	return out
 }
 
-// collisionKey is the stable per-collision identity used for storage and
-// dedupe: the precise symbol identity when available, falling back to the
-// legacy kind:name key (mirrors semantic.DiffKey).
 func collisionKey(collision semantic.DiffItem) string {
 	return semantic.DiffKey(collision)
 }

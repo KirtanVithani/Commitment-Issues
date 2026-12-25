@@ -1,5 +1,5 @@
-// Package fileutil provides utilities for working-tree file operations used
-// by Phase 3: content hashing, region-context hashing, and atomic writes.
+// Package fileutil provides utilities for working-tree file operations used by Phase 3: content hashing,
+// region-context hashing, and atomic writes.
 package fileutil
 
 import (
@@ -10,22 +10,19 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	git "CommitIssues/internal/git"
 )
 
-// ParserVersion is the current analysis schema version. Increment this when
-// the FileAnalysis shape or the conflict parser output changes in a way that
-// makes old snapshots incompatible.
 const ParserVersion = "1"
 
-// MaxFileSize is the maximum accepted file size for source code AST parsing (10 MB).
 const MaxFileSize = 10 * 1024 * 1024
 
-// IsBinaryContent reports whether data appears to be binary by scanning the
-// first 8000 bytes for null bytes (standard Git heuristic).
+// IsBinaryContent reports whether data appears to be binary by scanning the first 8000 bytes for null bytes
+// (standard Git heuristic).
 func IsBinaryContent(data []byte) bool {
 	limit := len(data)
 	if limit > 8000 {
@@ -49,20 +46,11 @@ func HashFile(absPath string) (string, error) {
 	return HashContent(data), nil
 }
 
-// RegionContextLines is the number of lines of surrounding context included
-// in the per-region context hash. Changing this value invalidates all stored
-// context hashes.
 const RegionContextLines = 3
 
-// RegionContextHash computes the SHA-256 hash of a conflict region's text
-// plus up to RegionContextLines lines of surrounding context from the
-// working-tree file content. The hash includes the full region markers so it
-// is sensitive to both the region content and its position in the file.
-//
-// allLines must be the working-tree file split on "\n" (no trailing empty
-// element). Indices are 1-based (ConflictRegion.StartLine / EndLine).
+// RegionContextHash computes the SHA-256 hash of a conflict region's text plus up to RegionContextLines
+// lines of surrounding context from the working-tree file content.
 func RegionContextHash(allLines []string, region git.ConflictRegion) string {
-	// Clamp to valid 0-based slice indices.
 	start := region.StartLine - 1 - RegionContextLines
 	if start < 0 {
 		start = 0
@@ -79,42 +67,41 @@ func RegionContextHash(allLines []string, region git.ConflictRegion) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// RegionContextHashesForFile computes per-region context hashes for all
-// regions in the working-tree file at absPath, keyed by fmt.Sprintf("%d",
-// region.Index). It also returns the raw file content hash.
-//
-// Returns an empty map (not nil) when no regions are found.
-func RegionContextHashesForFile(absPath string) (contentHash string, regionHashes map[string]string, err error) {
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return "", nil, fmt.Errorf("fileutil: cannot read %s: %w", absPath, err)
-	}
-	contentHash = HashContent(data)
-	content := string(data)
-
-	parsed := git.ParseConflictRegions(content)
-	regionHashes = make(map[string]string, len(parsed.Regions))
-
-	if len(parsed.Regions) == 0 {
-		return contentHash, regionHashes, nil
-	}
-
-	// Build line slice (without trailing empty element from trailing newline).
-	allLines := strings.Split(content, "\n")
-	if len(allLines) > 0 && allLines[len(allLines)-1] == "" {
-		allLines = allLines[:len(allLines)-1]
-	}
-
-	for _, region := range parsed.Regions {
-		key := fmt.Sprintf("%d", region.Index)
-		regionHashes[key] = RegionContextHash(allLines, region)
-	}
-	return contentHash, regionHashes, nil
+// WorkingTreeFile describes the conflict markers found in a file on disk.
+type WorkingTreeFile struct {
+	ContentHash  string
+	Regions      []git.ConflictRegion
+	RegionHashes map[string]string
+	Lines        int
+	Binary       bool
 }
 
-// IsWithinRoot reports whether target is inside or equal to root using
-// path-relative semantics (supporting filesystem/drive roots like "/" and "C:\")
-// and case-insensitive comparison on Windows.
+// InspectFile reads a working-tree file once and locates its conflict regions.
+func InspectFile(absPath string) (WorkingTreeFile, error) {
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return WorkingTreeFile{}, fmt.Errorf("fileutil: cannot read %s: %w", absPath, err)
+	}
+	file := WorkingTreeFile{ContentHash: HashContent(data), RegionHashes: map[string]string{}}
+	if IsBinaryContent(data) {
+		file.Binary = true
+		return file, nil
+	}
+	content := string(data)
+	file.Regions = git.ParseConflictRegions(content).Regions
+	file.Lines = strings.Count(content, "\n")
+	if len(file.Regions) == 0 {
+		return file, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	for _, region := range file.Regions {
+		file.RegionHashes[strconv.Itoa(region.Index)] = RegionContextHash(lines, region)
+	}
+	return file, nil
+}
+
+// IsWithinRoot reports whether target is inside or equal to root using path-relative semantics (supporting
+// filesystem/drive roots like "/" and "C:\") and case-insensitive comparison on Windows.
 func IsWithinRoot(root, target string) bool {
 	r := filepath.Clean(root)
 	t := filepath.Clean(target)
@@ -132,10 +119,8 @@ func IsWithinRoot(root, target string) bool {
 	return true
 }
 
-// ResolveCanonicalPath returns the cleaned absolute path of p, resolving any
-// symlinks along the existing ancestor chain so targets that do not exist yet
-// still catch escaping symlinked parent directories. Dangling or unreadable
-// symlinks fail closed with an error.
+// ResolveCanonicalPath returns the cleaned absolute path of p, resolving any symlinks along the existing
+// ancestor chain so targets that do not exist yet still catch escaping symlinked parent directories.
 func ResolveCanonicalPath(p string) (string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -170,11 +155,9 @@ func ResolveCanonicalPath(p string) (string, error) {
 	}
 }
 
-// AbsFilePath returns the absolute path of a repository-relative file,
-// verifying it stays inside repoRoot (including drive roots and symlinks).
-// Returns an error for path traversal, Windows drive escapes, or other unsafe paths.
+// AbsFilePath returns the absolute path of a repository-relative file, verifying it stays inside repoRoot
+// (including drive roots and symlinks).
 func AbsFilePath(repoRoot, relFile string) (string, error) {
-	// Reject obviously unsafe inputs before Join.
 	if strings.ContainsAny(relFile, "\x00") {
 		return "", fmt.Errorf("fileutil: file path contains NUL byte")
 	}
@@ -188,7 +171,6 @@ func AbsFilePath(repoRoot, relFile string) (string, error) {
 	joined := filepath.Join(absRepo, relFile)
 	cleaned := filepath.Clean(joined)
 
-	// Ensure the lexical path stays inside the repository root (works for "/" and "C:\").
 	if !IsWithinRoot(absRepo, cleaned) {
 		return "", fmt.Errorf("fileutil: path %q escapes repository root %q", relFile, absRepo)
 	}
@@ -209,9 +191,7 @@ func AbsFilePath(repoRoot, relFile string) (string, error) {
 	return cleaned, nil
 }
 
-// AtomicWrite writes data to targetPath atomically using a temp file in the
-// same directory, then renaming. This ensures either the old or new content
-// is visible, never a partial write.
+// AtomicWrite writes data to targetPath atomically using a temp file in the same directory, then renaming.
 func AtomicWrite(targetPath string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".commit-issues-tmp-*")
@@ -220,7 +200,6 @@ func AtomicWrite(targetPath string, data []byte, perm os.FileMode) error {
 	}
 	tmpName := tmp.Name()
 
-	// Always attempt cleanup on failure.
 	success := false
 	defer func() {
 		if !success {
@@ -246,21 +225,12 @@ func AtomicWrite(targetPath string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// renameWindowsRetries bounds the retry loop for transient Windows sharing
-// violations (antivirus/indexer briefly holding the target open).
+// renameWindowsRetries bounds the retry loop for transient Windows sharing violations (antivirus/indexer
+// briefly holding the target open).
 const renameWindowsRetries = 10
 
-// renameWindowsRetryDelay is the fixed backoff between rename retries; the
-// typical Defender/indexer lock clears within tens of milliseconds.
 const renameWindowsRetryDelay = 20 * time.Millisecond
 
-// renameWithFallback renames tmp onto target. On Windows, os.Rename fails
-// with "Access is denied" when the target has ANY open handle — antivirus
-// scanners, search indexers and editors commonly hold targets open for tens
-// of milliseconds. The fallback retries briefly, then removes the locked
-// target and renames into the now-free path (still atomic-in-practice for a
-// writer that already opened the handle, and strictly safer than failing the
-// whole apply). On non-Windows platforms this is a plain os.Rename.
 func renameWithFallback(tmpName, targetPath string) error {
 	err := os.Rename(tmpName, targetPath)
 	if err == nil || runtime.GOOS != "windows" {
@@ -272,29 +242,20 @@ func renameWithFallback(tmpName, targetPath string) error {
 			return nil
 		}
 	}
-	// Last resort: back up the locked target, unlink it, and rename into place.
-	// The backup makes the operation recoverable: if the final rename fails
-	// (antivirus still holding the directory, permissions, disk full), the
-	// original file is restored instead of being permanently lost. Without
-	// this, AtomicWrite's deferred tmp cleanup would delete the only copy once
-	// the target had already been unlinked.
 	backupPath := targetPath + ".commitissues-bak"
 	if backupErr := os.Rename(targetPath, backupPath); backupErr != nil {
 		if !os.IsNotExist(backupErr) {
-			return err // surface the original rename failure
+			return err
 		}
-		// Target vanished between attempts: just try the rename again.
 		return os.Rename(tmpName, targetPath)
 	}
 	if renameErr := os.Rename(tmpName, targetPath); renameErr != nil {
-		// Restore the original file so no data is lost.
 		if restoreErr := os.Rename(backupPath, targetPath); restoreErr != nil {
 			return fmt.Errorf("rename failed (%v) and restore of backup %s failed (%v); original content preserved at %s",
 				renameErr, backupPath, restoreErr, backupPath)
 		}
 		return renameErr
 	}
-	// Success: drop the backup. A failure here is harmless (a stale .bak).
 	_ = os.Remove(backupPath)
 	return nil
 }

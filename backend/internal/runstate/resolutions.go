@@ -8,21 +8,11 @@ import (
 	"CommitIssues/internal/validation"
 )
 
-// Resolution storage on the Run. Resolutions are keyed by their
-// opaque, URL-safe ID and carry their own repository
-// qualification (repository root + relative file path), so
-// identical paths in different repositories never overwrite one
-// another. Events are an append-only, sequence-ordered audit
-// log. All access is guarded by the run lock, mirroring the
-// existing collection behaviour.
-
-// SaveResolution stores or replaces one resolution, keyed by its
-// opaque ID. When the resolution carries no ID, one is
-// generated and returned in the stored copy. The stored value is
-// returned so callers always persist the generated identifier.
+// SaveResolution stores or replaces one resolution, keyed by its opaque ID.
 func (r *Run) SaveResolution(res resolutions.Resolution) resolutions.Resolution {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.revision.Add(1)
 	if res.ID == "" {
 		res.ID = resolutions.NewID()
 	}
@@ -41,10 +31,8 @@ func (r *Run) GetResolution(id string) (resolutions.Resolution, bool) {
 	return res, true
 }
 
-// FindResolutionBySuggestion returns the most recent resolution
-// for a suggestion ID (deterministic tie-break by ID), so a
-// client can locate the resolution belonging to the current
-// suggestion revision.
+// FindResolutionBySuggestion returns the most recent resolution for a suggestion ID (deterministic
+// tie-break by ID), so a client can locate the resolution belonging to the current suggestion revision.
 func (r *Run) FindResolutionBySuggestion(suggestionID string) (resolutions.Resolution, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -64,8 +52,7 @@ func (r *Run) FindResolutionBySuggestion(suggestionID string) (resolutions.Resol
 	return best, found
 }
 
-// ResolutionsFor returns every resolution for a repository/file
-// pair, ordered by creation time then ID.
+// ResolutionsFor returns every resolution for a repository/file pair, ordered by creation time then ID.
 func (r *Run) ResolutionsFor(repoRoot, file string) []resolutions.Resolution {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -80,9 +67,8 @@ func (r *Run) ResolutionsFor(repoRoot, file string) []resolutions.Resolution {
 	return out
 }
 
-// AllResolutions returns every resolution ordered deterministically
-// by repository, file, creation time and ID, so enumeration is
-// stable regardless of insertion order.
+// AllResolutions returns every resolution ordered deterministically by repository, file, creation time and
+// ID, so enumeration is stable regardless of insertion order.
 func (r *Run) AllResolutions() []resolutions.Resolution {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -115,15 +101,8 @@ func sortResolutionByCreated(items []resolutions.Resolution) {
 	})
 }
 
-// RecordResolutionEvent appends one immutable audit event,
-// assigning the next run-wide monotonic sequence number under
-// the run lock. A zero timestamp is replaced with the current
-// UTC time so the audit order is always well-defined.
-//
-// The log is bounded: once DefaultMaxResolutionEvents entries are retained,
-// the oldest are evicted so a long-lived server (days of merges, repeated
-// branch switches) cannot grow memory without limit. The sequence counter is
-// never reset, so retained events keep globally increasing Sequence values.
+// RecordResolutionEvent appends one immutable audit event, assigning the next run-wide monotonic sequence
+// number under the run lock.
 func (r *Run) RecordResolutionEvent(event resolutions.ResolutionEvent) resolutions.ResolutionEvent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -133,8 +112,7 @@ func (r *Run) RecordResolutionEvent(event resolutions.ResolutionEvent) resolutio
 	r.eventSeq++
 	event.Sequence = r.eventSeq
 	r.resolutionEvents = append(r.resolutionEvents, event)
-	if max := r.maxEvents(); len(r.resolutionEvents) > max {
-		drop := len(r.resolutionEvents) - max
+	if drop := len(r.resolutionEvents) - DefaultMaxResolutionEvents; drop > 0 {
 		trimmed := make([]resolutions.ResolutionEvent, len(r.resolutionEvents)-drop)
 		copy(trimmed, r.resolutionEvents[drop:])
 		r.resolutionEvents = trimmed
@@ -142,25 +120,7 @@ func (r *Run) RecordResolutionEvent(event resolutions.ResolutionEvent) resolutio
 	return event
 }
 
-// maxEvents returns the configured cap on retained audit events, falling back
-// to DefaultMaxResolutionEvents when unset.
-func (r *Run) maxEvents() int {
-	if r.resolutionEventLimit > 0 {
-		return r.resolutionEventLimit
-	}
-	return DefaultMaxResolutionEvents
-}
-
-// SetResolutionEventLimit overrides the bounded audit-log size (used by tests
-// and future configuration). Non-positive values restore the default.
-func (r *Run) SetResolutionEventLimit(limit int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.resolutionEventLimit = limit
-}
-
-// ResolutionEvents returns the audit events of one resolution in
-// sequence order.
+// ResolutionEvents returns the audit events of one resolution in sequence order.
 func (r *Run) ResolutionEvents(resolutionID string) []resolutions.ResolutionEvent {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -173,23 +133,7 @@ func (r *Run) ResolutionEvents(resolutionID string) []resolutions.ResolutionEven
 	return out
 }
 
-// AllResolutionEvents returns every audit event in sequence
-// order, as a copy that callers may mutate freely.
-func (r *Run) AllResolutionEvents() []resolutions.ResolutionEvent {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]resolutions.ResolutionEvent, len(r.resolutionEvents))
-	copy(out, r.resolutionEvents)
-	return out
-}
-
-// TryBeginResolutionApply atomically registers an in-flight
-// apply for the given resolution ID. It reports false when an
-// apply for the same resolution is already in progress, which
-// makes concurrent apply attempts for one resolution produce
-// exactly one success and one APPLY_IN_PROGRESS (or, after the
-// first completes, ALREADY_APPLIED) response. Always pair with
-// EndResolutionApply.
+// TryBeginResolutionApply atomically registers an in-flight apply for the given resolution ID.
 func (r *Run) TryBeginResolutionApply(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -207,8 +151,8 @@ func (r *Run) EndResolutionApply(id string) {
 	delete(r.resolutionInFlight, id)
 }
 
-// TryBeginResolutionRevert registers an in-flight revert for the resolution ID,
-// reusing the per-resolution in-flight tracker.
+// TryBeginResolutionRevert registers an in-flight revert for the resolution ID, reusing the per-resolution
+// in-flight tracker.
 func (r *Run) TryBeginResolutionRevert(id string) bool {
 	return r.TryBeginResolutionApply(id)
 }

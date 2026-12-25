@@ -1,78 +1,43 @@
 // Package api resolution handlers — Phase 5.
-//
-// Endpoints:
-//
-//	GET  /api/resolutions/{id}
-//	POST /api/resolutions/{id}/preview
-//	POST /api/resolutions/{id}/approve
-//	POST /api/resolutions/{id}/apply
-//	POST /api/resolutions/{id}/revert
-//	GET  /api/resolutions/{id}/validation
-//	POST /api/analysis/refresh
-//
-// All mutation endpoints require the caller to supply the resolution ID,
-// repository root, relative file path, and suggestion revision. Ambiguous
-// bare-file mutation requests are rejected.
 package api
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
 
-	ai "CommitIssues/internal/ai"
 	"CommitIssues/internal/apply"
-	"CommitIssues/internal/engine"
-	"CommitIssues/internal/git"
 	"CommitIssues/internal/parser"
 	"CommitIssues/internal/patch"
 	"CommitIssues/internal/resolutions"
 	"CommitIssues/internal/runstate"
 	"CommitIssues/internal/safeguard"
-	"CommitIssues/internal/suggestions"
-	"CommitIssues/internal/validation"
 )
 
 // mutationRequest is the body required by all mutation endpoints.
 type mutationRequest struct {
-	// ResolutionID repeats the URL path ID so callers can verify routing.
-	ResolutionID string `json:"resolutionId"`
-	// RepositoryRoot is the canonical repository root.
-	RepositoryRoot string `json:"repositoryRoot"`
-	// File is the repository-relative file path.
-	File string `json:"file"`
-	// SuggestionRevision is the caller's expected suggestion revision.
-	SuggestionRevision int `json:"suggestionRevision"`
-	// ExpectedContentHash, when non-empty, must match the working-tree hash.
+	ResolutionID        string `json:"resolutionId"`
+	RepositoryRoot      string `json:"repositoryRoot"`
+	File                string `json:"file"`
+	SuggestionRevision  int    `json:"suggestionRevision"`
 	ExpectedContentHash string `json:"expectedContentHash,omitempty"`
-	// Replacement, when non-empty on /preview, overrides the stored AI
-	// replacement with the user's hand-edited code before the diff is built.
-	// This powers the "Edit Before Approving" sandbox: the developer can fix a
-	// typo or add a parameter without rejecting the whole suggestion. The
-	// edited code is validated by the same syntax/mapping checks as AI output.
-	Replacement string `json:"replacement,omitempty"`
+	Replacement         string `json:"replacement,omitempty"`
 }
 
-// resolutionResponse wraps a single resolution for API responses.
 type resolutionResponse struct {
 	Success bool                   `json:"success"`
 	Data    resolutions.Resolution `json:"data"`
 }
 
-// validationResponse wraps validation events for one resolution.
 type validationResponse struct {
 	Success bool                          `json:"success"`
 	Data    []resolutions.ResolutionEvent `json:"data"`
 }
 
-// registerResolutionHandlers registers all /api/resolutions/* routes on mux.
-// It is called from NewHandler so the routes are wired alongside the existing
-// API surface.
-func registerResolutionHandlers(mux *http.ServeMux, run *runstate.Run) {
-	// /api/resolutions (list all, filter, or create a proposal)
+func (s *Server) registerResolutionHandlers(mux *http.ServeMux) {
+	run := s.run
 	mux.HandleFunc("/api/resolutions", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			file := r.URL.Query().Get("file")
@@ -110,9 +75,7 @@ func registerResolutionHandlers(mux *http.ServeMux, run *runstate.Run) {
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "GET, POST /api/resolutions")
 	})
 
-	// /api/resolutions/{id}[/{action}]
 	mux.HandleFunc("/api/resolutions/", func(w http.ResponseWriter, r *http.Request) {
-		// Parse the path: /api/resolutions/{id}[/{action}]
 		path := strings.TrimPrefix(r.URL.Path, "/api/resolutions/")
 		parts := strings.SplitN(path, "/", 2)
 		if len(parts) == 0 || parts[0] == "" {
@@ -139,7 +102,7 @@ func registerResolutionHandlers(mux *http.ServeMux, run *runstate.Run) {
 			handleApprove(w, r, run, resID)
 
 		case r.Method == http.MethodPost && action == "apply":
-			handleApply(w, r, run, resID)
+			s.handleApply(w, r, run, resID)
 
 		case r.Method == http.MethodPost && action == "revert":
 			handleRevert(w, r, run, resID)
@@ -151,7 +114,6 @@ func registerResolutionHandlers(mux *http.ServeMux, run *runstate.Run) {
 	})
 }
 
-// handleCreateResolution explicitly creates or proposes a resolution for an eligible suggestion or collision.
 func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstate.Run) {
 	var req struct {
 		SuggestionID   string `json:"suggestionId,omitempty"`
@@ -192,7 +154,6 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		return
 	}
 
-	// If linked to an existing suggestion that already has a resolution, return it
 	if req.SuggestionID != "" {
 		if res, ok := run.FindResolutionBySuggestion(req.SuggestionID); ok {
 			writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: res})
@@ -260,7 +221,6 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 	writeJSON(w, http.StatusCreated, resolutionResponse{Success: true, Data: res})
 }
 
-// handleGetResolution returns the resolution by ID.
 func handleGetResolution(w http.ResponseWriter, r *http.Request, run *runstate.Run, resID string) {
 	res, ok := run.GetResolution(resID)
 	if !ok {
@@ -271,7 +231,6 @@ func handleGetResolution(w http.ResponseWriter, r *http.Request, run *runstate.R
 	writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: res})
 }
 
-// handleGetValidation returns the audit events and validation result for a resolution.
 func handleGetValidation(w http.ResponseWriter, r *http.Request, run *runstate.Run, resID string) {
 	res, ok := run.GetResolution(resID)
 	if !ok {
@@ -297,8 +256,6 @@ func handleGetValidation(w http.ResponseWriter, r *http.Request, run *runstate.R
 	})
 }
 
-// handlePreview generates a read-only diff for the resolution and marks it
-// as "previewed". It never writes to the working-tree file.
 func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, resID string) {
 	var req mutationRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -322,7 +279,6 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Check status.
 	if res.Status == resolutions.StatusApplied {
 		writeResolutionError(w, &safeguard.SafeError{Code: resolutions.CodeAlreadyApplied, Message: "resolution is already applied"})
 		return
@@ -332,7 +288,6 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Suggestion revision verification.
 	if req.SuggestionRevision != 0 {
 		if err := safeguard.VerifyRevision(res.Revision, req.SuggestionRevision); err != nil {
 			writeResolutionError(w, err)
@@ -340,7 +295,6 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		}
 	}
 
-	// Safety checks: canonicalize repo and verify file path.
 	absRepo, err := safeguard.VerifyRepository(req.RepositoryRoot)
 	if err != nil {
 		writeResolutionError(w, err)
@@ -363,7 +317,6 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Load the analysis snapshot.
 	analysis, found := run.GetAnalysis(absRepo, req.File)
 	if !found {
 		analysis, found = run.FindAnalysis(req.File)
@@ -374,7 +327,6 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Working tree verification (content hash, conflict region, context hash).
 	wtCheck, wtErr := safeguard.VerifyWorkingTree(absPath, analysis, res.RegionID)
 	if wtErr != nil {
 		writeResolutionError(w, wtErr)
@@ -388,20 +340,12 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Build the preview (read-only, never writes to disk). When the caller
-	// supplies an edited replacement ("Edit Before Approving"), apply it to a
-	// copy of the resolution so the diff reflects the user's code. The edit is
-	// validated by patch.Build exactly like AI output (syntax + region mapping)
-	// and only persisted if the build succeeds.
+	// Build the preview (read-only, never writes to disk).
 	buildRes := res
 	if req.Replacement != "" {
 		buildRes.Replacement = req.Replacement
 	}
 
-	// Combine every collision that shares this conflict region. A region can
-	// contain several structural collisions, and each resolution only carries
-	// one collision's replacement; previewing them in isolation would show (and
-	// later apply) a diff that silently deletes the other collisions.
 	combined, participants, combineErr := apply.CombineRegionReplacement(run, analysis, buildRes)
 	if combineErr != nil {
 		writeResolutionError(w, &safeguard.SafeError{
@@ -418,9 +362,6 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Update the resolution (including any accepted edit). Keep the
-	// per-collision replacement on the record; only the combined text is used
-	// to build the preview so it can be recomputed as siblings change.
 	if req.Replacement != "" {
 		res.Replacement = req.Replacement
 	}
@@ -446,19 +387,11 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 	}
 
 	writeJSON(w, http.StatusOK, struct {
-		Success bool `json:"success"`
-		// Data is the updated resolution record.
-		Data resolutions.Resolution `json:"data"`
-		// ProposedContent is the complete file content that apply would write.
-		// It is read-only and lets clients show a real diff instead of
-		// reconstructing a patch themselves.
-		ProposedContent string `json:"proposedContent,omitempty"`
-		// UnifiedDiff mirrors ProposedContent as a unified diff.
-		UnifiedDiff string `json:"unifiedDiff,omitempty"`
-		// RegionResolutionIDs lists every resolution whose replacement is part
-		// of this region. All of them must be approved before the region can
-		// be applied.
-		RegionResolutionIDs []string `json:"regionResolutionIds,omitempty"`
+		Success             bool                   `json:"success"`
+		Data                resolutions.Resolution `json:"data"`
+		ProposedContent     string                 `json:"proposedContent,omitempty"`
+		UnifiedDiff         string                 `json:"unifiedDiff,omitempty"`
+		RegionResolutionIDs []string               `json:"regionResolutionIds,omitempty"`
 	}{
 		Success:             true,
 		Data:                res,
@@ -468,7 +401,6 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 	})
 }
 
-// handleApprove records explicit user approval for a previewed resolution.
 func handleApprove(w http.ResponseWriter, r *http.Request, run *runstate.Run, resID string) {
 	var req mutationRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -492,7 +424,6 @@ func handleApprove(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Check status.
 	if res.Status == resolutions.StatusApplied {
 		writeResolutionError(w, &safeguard.SafeError{
 			Code:    resolutions.CodeAlreadyApplied,
@@ -508,7 +439,6 @@ func handleApprove(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Suggestion revision verification.
 	if req.SuggestionRevision != 0 {
 		if err := safeguard.VerifyRevision(res.Revision, req.SuggestionRevision); err != nil {
 			writeResolutionError(w, err)
@@ -516,7 +446,6 @@ func handleApprove(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		}
 	}
 
-	// Safety: re-check repository and file.
 	absRepo, err := safeguard.VerifyRepository(req.RepositoryRoot)
 	if err != nil {
 		writeResolutionError(w, err)
@@ -539,7 +468,6 @@ func handleApprove(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		return
 	}
 
-	// Verify the working-tree file still matches stored context.
 	analysis, found := run.GetAnalysis(absRepo, req.File)
 	if !found {
 		analysis, found = run.FindAnalysis(req.File)
@@ -585,7 +513,7 @@ func handleApprove(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 }
 
 // handleApply applies an approved resolution atomically.
-func handleApply(w http.ResponseWriter, r *http.Request, run *runstate.Run, resID string) {
+func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, run *runstate.Run, resID string) {
 	var req mutationRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -601,7 +529,6 @@ func handleApply(w http.ResponseWriter, r *http.Request, run *runstate.Run, resI
 		return
 	}
 
-	// Load the analysis snapshot before delegating to apply.Apply.
 	absRepo, err := safeguard.VerifyRepository(req.RepositoryRoot)
 	if err != nil {
 		writeResolutionError(w, err)
@@ -617,29 +544,13 @@ func handleApply(w http.ResponseWriter, r *http.Request, run *runstate.Run, resI
 		return
 	}
 
-	valCfg := run.GetValidationConfig()
-	if valCfg == nil {
-		envCfg := validation.ConfigFromEnv()
-		if len(envCfg.AllowList) > 0 {
-			valCfg = &envCfg
-		}
-	}
-	if valCfg != nil {
-		if valCfg.RepoRoot == "" {
-			valCfg.RepoRoot = absRepo
-		}
-		if valCfg.WorkDir == "" {
-			valCfg.WorkDir = absRepo
-		}
-	}
-
 	result, applyErr := apply.Apply(r.Context(), run, analysis, apply.ApplyRequest{
 		ResolutionID:        resID,
 		RepositoryRoot:      req.RepositoryRoot,
 		File:                req.File,
 		SuggestionRevision:  req.SuggestionRevision,
 		ExpectedContentHash: req.ExpectedContentHash,
-	}, valCfg)
+	}, s.validationConfig(absRepo))
 
 	if applyErr != nil {
 		writeResolutionError(w, applyErr)
@@ -661,8 +572,6 @@ func handleApply(w http.ResponseWriter, r *http.Request, run *runstate.Run, resI
 	})
 }
 
-// handleRevert rolls back an applied resolution using only the server-side
-// pre-apply snapshot and post-apply content hash recorded at apply time.
 func handleRevert(w http.ResponseWriter, r *http.Request, run *runstate.Run, resID string) {
 	var req mutationRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -692,137 +601,63 @@ func handleRevert(w http.ResponseWriter, r *http.Request, run *runstate.Run, res
 	writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: res})
 }
 
-// handleAnalysisRefresh re-scans a repository/file pair and regenerates the
-// analysis and suggestions after a stale-file failure.
-func handleAnalysisRefresh(mux *http.ServeMux, run *runstate.Run) {
-	mux.HandleFunc("/api/analysis/refresh", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED",
-				"POST /api/analysis/refresh")
+func (s *Server) handleAnalysisRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "POST /api/analysis/refresh")
+		return
+	}
+	var req target
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	repo := req.RepositoryRoot
+	if repo == "" || repo == "." {
+		repo = resolveRunRepo(s.run, "")
+		if analysis, ok := s.run.FindAnalysis(req.File); ok && req.File != "" {
+			repo = analysis.Repository
+		}
+	}
+	repo, err := safeguard.VerifyRepository(repo)
+	if err != nil {
+		writeResolutionError(w, err)
+		return
+	}
+	if !ensureRepoAllowed(w, s.run, repo) {
+		return
+	}
+	if req.File == "" {
+		if err := s.Analyze(r.Context(), repo); err != nil {
+			writeError(w, http.StatusInternalServerError, "SCAN_ERROR", err.Error())
 			return
 		}
-
-		var req struct {
-			RepositoryRoot string `json:"repositoryRoot"`
-			File           string `json:"file"`
+		writeData(w, struct{}{})
+		return
+	}
+	if _, err := safeguard.VerifyFilePath(repo, req.File); err != nil {
+		writeResolutionError(w, err)
+		return
+	}
+	for _, res := range s.run.ResolutionsFor(repo, req.File) {
+		switch res.Status {
+		case resolutions.StatusProposed, resolutions.StatusPreviewed, resolutions.StatusApproved:
+			previous := res.Status
+			res.Status, res.ApprovalStatus = resolutions.StatusStale, resolutions.ApprovalExpired
+			s.run.SaveResolution(res)
+			s.run.RecordResolutionEvent(resolutions.ResolutionEvent{
+				ResolutionID: res.ID, RunID: res.RunID, Repository: res.Repository, File: res.File,
+				Actor: resolutions.ActorSystem, Type: resolutions.EventStale,
+				PreviousStatus: previous, NewStatus: resolutions.StatusStale,
+			})
 		}
-		if !decodeJSONBody(w, r, &req) {
-			return
-		}
-		// Fallback chain for repositoryRoot: the request body, then the
-		// Fallback chain for repositoryRoot: the request body, then the
-		// repository of the stored analysis for this file, then the run's
-		// configured repository. The frontend often navigates with only
-		// ?file=<path> (item.repository can be empty), so a bare file must
-		// still be refreshable rather than failing with 400.
-		if req.RepositoryRoot == "" || req.RepositoryRoot == "." {
-			if req.File != "" {
-				if analysis, ok := run.FindAnalysis(req.File); ok && analysis.Repository != "" {
-					req.RepositoryRoot = analysis.Repository
-				}
-			}
-			if req.RepositoryRoot == "" || req.RepositoryRoot == "." {
-				if meta := run.GetRepositoryMetadata(); meta.Path != "" {
-					req.RepositoryRoot = meta.Path
-				} else {
-					req.RepositoryRoot = engine.ResolveScanRoot(".")
-				}
-			}
-		}
-
-		absRepo, err := safeguard.VerifyRepository(req.RepositoryRoot)
-		if err != nil {
-			writeResolutionError(w, err)
-			return
-		}
-		if !ensureRepoAllowed(w, run, absRepo) {
-			return
-		}
-
-		// If file is empty, perform a full workspace / repository refresh.
-		if req.File == "" {
-			conflictsByRepo, repoRoots, scanErr := engine.FindConflicts(r.Context(), absRepo)
-			if scanErr != nil {
-				writeError(w, http.StatusInternalServerError, "SCAN_ERROR", scanErr.Error())
-				return
-			}
-			if len(repoRoots) > 0 {
-				root := repoRoots[0]
-				run.SetRepositoryMetadata(runstate.RepositoryMetadata{
-					Name:           filepath.Base(root),
-					CurrentBranch:  git.CurrentBranch(root),
-					IncomingBranch: git.IncomingBranch(root),
-					Path:           root,
-				})
-			}
-			cfg := engine.DefaultConfig()
-			for _, rRoot := range repoRoots {
-				conflicts := conflictsByRepo[rRoot]
-				if len(conflicts) > 0 {
-					_, _ = engine.ProcessRepository(r.Context(), run, rRoot, conflicts, cfg, false)
-				}
-			}
-			writeJSON(w, http.StatusOK, struct {
-				Success bool   `json:"success"`
-				Message string `json:"message"`
-			}{Success: true, Message: "workspace analysis refreshed"})
-			return
-		}
-
-		if _, pathErr := safeguard.VerifyFilePath(absRepo, req.File); pathErr != nil {
-			writeResolutionError(w, pathErr)
-			return
-		}
-
-		// Mark all resolutions for this file as stale, capturing real previous status.
-		for _, res := range run.ResolutionsFor(absRepo, req.File) {
-			if res.Status == resolutions.StatusProposed ||
-				res.Status == resolutions.StatusPreviewed ||
-				res.Status == resolutions.StatusApproved {
-				prevStatus := res.Status
-				res.Status = resolutions.StatusStale
-				res.ApprovalStatus = resolutions.ApprovalExpired
-				run.SaveResolution(res)
-				run.RecordResolutionEvent(resolutions.ResolutionEvent{
-					ResolutionID:   res.ID,
-					RunID:          res.RunID,
-					Repository:     res.Repository,
-					File:           res.File,
-					Actor:          resolutions.ActorSystem,
-					Type:           resolutions.EventStale,
-					PreviousStatus: prevStatus,
-					NewStatus:      resolutions.StatusStale,
-				})
-			}
-		}
-
-		// Re-run real conflict analysis on the working-tree file using the engine pipeline.
-		if outcome := engine.ProcessConflictFile(r.Context(), run, absRepo, req.File, engine.DefaultConfig(), false); outcome.Err != nil {
-			writeError(w, http.StatusBadRequest, "REFRESH_FAILED", outcome.Err.Error())
-			return
-		}
-
-		// Regenerate suggestions and fresh resolutions for the file; surface optional AI warning cleanly.
-		generator := &suggestions.Generator{
-			Cfg: ai.ConfigFromEnv(),
-		}
-		warning := ""
-		if _, genErr := generator.GenerateForFile(r.Context(), run, absRepo, req.File); genErr != nil {
-			warning = genErr.Error()
-		}
-
-		writeJSON(w, http.StatusOK, struct {
-			Success bool   `json:"success"`
-			Message string `json:"message"`
-			Warning string `json:"warning,omitempty"`
-		}{Success: true, Message: fmt.Sprintf("analysis refreshed for %s", req.File), Warning: warning})
-	})
+	}
+	if err := s.reload(r.Context(), repo, req.File); err != nil {
+		writeError(w, http.StatusBadRequest, "REFRESH_FAILED", err.Error())
+		return
+	}
+	writeData(w, struct{}{})
 }
 
-// writeResolutionError maps typed resolution and safeguard errors to stable
-// HTTP error responses with appropriate status codes.
 func writeResolutionError(w http.ResponseWriter, err error) {
-	// Detect *safeguard.SafeError and *patch.PatchError.
 	type coder interface {
 		Error() string
 	}
@@ -838,7 +673,6 @@ func writeResolutionError(w http.ResponseWriter, err error) {
 	}
 }
 
-// resolutionHTTPStatus maps stable error codes to HTTP status codes.
 func resolutionHTTPStatus(code resolutions.ErrorCode) int {
 	switch code {
 	case resolutions.CodeResolutionNotFound:
@@ -856,7 +690,7 @@ func resolutionHTTPStatus(code resolutions.ErrorCode) int {
 	case resolutions.CodeInvalidPatch:
 		return http.StatusUnprocessableEntity
 	case resolutions.CodeValidationFailure:
-		return http.StatusOK // applied but validation failed
+		return http.StatusOK
 	case resolutions.CodeRollbackFailure:
 		return http.StatusConflict
 	case resolutions.CodeApplyInProgress:
@@ -865,9 +699,3 @@ func resolutionHTTPStatus(code resolutions.ErrorCode) int {
 		return http.StatusInternalServerError
 	}
 }
-
-// resolutionHTTPStatus and writeResolutionError are complete above.
-
-// _ prevents unused import errors.
-var _ = context.Background
-var _ = validation.StatusPassed

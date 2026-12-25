@@ -10,12 +10,6 @@ import (
 	"time"
 )
 
-// Configuration environment variables. Precedence is:
-//  1. CLI flags / explicit struct overrides
-//  2. Environment variables (AI_*)
-//  3. Provider defaults
-//
-// Ollama is the default provider only when no provider is configured.
 const (
 	EnvProvider            = "AI_PROVIDER"
 	EnvModel               = "AI_MODEL"
@@ -27,61 +21,24 @@ const (
 	EnvMaxPromptSize       = "AI_MAX_PROMPT_BYTES"
 	EnvMaxResponseSize     = "AI_MAX_RESPONSE_BYTES"
 	EnvRetryBackoff        = "AI_RETRY_BACKOFF"
-	// EnvReadmeContext enables/disables README pre-context (default: true).
-	EnvReadmeContext = "AI_README_CONTEXT"
-	// EnvReadmeMaxBytes caps the README excerpt size in bytes (default: 4096).
-	EnvReadmeMaxBytes = "AI_README_MAX_BYTES"
-	// EnvPayloadFormat selects the serialization format for AI-bound payloads:
-	// "toon" (default) or "json" (fallback).
-	EnvPayloadFormat = "AI_PAYLOAD_FORMAT"
-	// EnvLegacyOllamaBaseURL keeps backward compatibility with the previously
-	// documented OLLAMA_BASE_URL variable for the Ollama provider.
+	EnvReadmeContext       = "AI_README_CONTEXT"
+	EnvReadmeMaxBytes      = "AI_README_MAX_BYTES"
+	EnvPayloadFormat       = "AI_PAYLOAD_FORMAT"
 	EnvLegacyOllamaBaseURL = "OLLAMA_BASE_URL"
 )
 
-// Documented provider defaults. The default Ollama model is part of the
-// project documentation and must remain explicit here.
 const (
-	// DefaultProvider is Ollama-first per the Phase 2 plan.
-	DefaultProvider = "ollama"
-	// DefaultOllamaModel is the documented default model for Ollama.
-	DefaultOllamaModel = "qwen2.5-coder:7b"
-	// DefaultOllamaBaseURL is the standard local Ollama OpenAI-compatible port.
-	DefaultOllamaBaseURL = "http://localhost:11434/v1"
-	// DefaultGeminiModel is the documented default model for Gemini. It must
-	// be a model id that actually exists on the v1beta generateContent
-	// endpoint; the previously documented "gemini-3.5-flash" 404s.
-	DefaultGeminiModel = "gemini-2.0-flash"
-	// DefaultGroqModel is the documented default model for Groq.
-	DefaultGroqModel = "llama-3.3-70b-versatile"
-	// DefaultGroqBaseURL is Groq's OpenAI-compatible endpoint.
-	DefaultGroqBaseURL = "https://api.groq.com/openai/v1"
-	// geminiAPIBaseURL is the Gemini Generative Language API root.
-	geminiAPIBaseURL = "https://generativelanguage.googleapis.com/v1beta"
-	// DefaultRequestTimeout bounds a single AI request.
-	DefaultRequestTimeout = 60 * time.Second
-	// DefaultRetryCount is the number of retries after the first attempt.
-	DefaultRetryCount = 2
-	// DefaultConfidenceThreshold flags suggestions below this confidence.
+	DefaultRequestTimeout      = 60 * time.Second
+	DefaultRetryCount          = 2
 	DefaultConfidenceThreshold = 70
-	// DefaultMaxPromptSize bounds the prompt payload sent to a provider.
-	DefaultMaxPromptSize = 512 * 1024
-	// DefaultMaxResponseSize bounds the accepted HTTP response body.
-	DefaultMaxResponseSize = 1024 * 1024
-	// DefaultPayloadFormat is the default serialization for AI-bound payloads.
-	// TOON is measurably smaller for the uniform arrays that dominate the
-	// payload (see `go run . bench`); "json" remains the per-run fallback.
-	DefaultPayloadFormat = "toon"
-	// DefaultRetryBackoff is the initial retry backoff; it grows exponentially
-	// and is capped by MaxRetryBackoff.
-	DefaultRetryBackoff = 500 * time.Millisecond
-	// MaxRetryBackoff caps exponential growth.
-	MaxRetryBackoff = 4 * time.Second
+	DefaultMaxPromptSize       = 512 * 1024
+	DefaultMaxResponseSize     = 1024 * 1024
+	DefaultPayloadFormat       = "toon"
+	DefaultRetryBackoff        = 500 * time.Millisecond
+	MaxRetryBackoff            = 4 * time.Second
 )
 
-// Config is the single shared AI configuration used by the CLI, the backend
-// API and suggestion generation. It replaces the previous ad-hoc per-callsite
-// provider/model literals.
+// Config is the single shared AI configuration used by the CLI, the backend API and suggestion generation.
 type Config struct {
 	Provider            string        `json:"provider"`
 	Model               string        `json:"model"`
@@ -93,60 +50,31 @@ type Config struct {
 	ConfidenceThreshold int           `json:"confidenceThreshold"`
 	MaxPromptSize       int           `json:"maxPromptSize"`
 	MaxResponseSize     int           `json:"maxResponseSize"`
-	// PayloadFormat selects the encoding for AI-bound payloads: "toon"
-	// (default) or "json" (fallback). An empty value means the default.
-	PayloadFormat string `json:"payloadFormat,omitempty"`
+	PayloadFormat       string        `json:"payloadFormat,omitempty"`
 }
 
-// AIConfig is retained as an alias so existing call sites keep compiling
-// while the richer unified Config replaces the four-field original.
-type AIConfig = Config
-
-// Default returns the documented defaults for the given provider. An unknown
-// or empty provider falls back to Ollama (the documented Ollama-first default).
+// Default returns the documented defaults for the given provider.
 func Default(provider string) Config {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "gemini":
-		return Config{
-			Provider:            "gemini",
-			Model:               DefaultGeminiModel,
-			RequestTimeout:      DefaultRequestTimeout,
-			RetryCount:          DefaultRetryCount,
-			RetryBackoff:        DefaultRetryBackoff,
-			ConfidenceThreshold: DefaultConfidenceThreshold,
-			MaxPromptSize:       DefaultMaxPromptSize,
-			MaxResponseSize:     DefaultMaxResponseSize,
-		}
-	case "groq":
-		return Config{
-			Provider:            "groq",
-			Model:               DefaultGroqModel,
-			BaseURL:             DefaultGroqBaseURL,
-			RequestTimeout:      DefaultRequestTimeout,
-			RetryCount:          DefaultRetryCount,
-			RetryBackoff:        DefaultRetryBackoff,
-			ConfidenceThreshold: DefaultConfidenceThreshold,
-			MaxPromptSize:       DefaultMaxPromptSize,
-			MaxResponseSize:     DefaultMaxResponseSize,
-		}
-	default:
-		return Config{
-			Provider:            DefaultProvider,
-			Model:               DefaultOllamaModel,
-			BaseURL:             DefaultOllamaBaseURL,
-			RequestTimeout:      DefaultRequestTimeout,
-			RetryCount:          DefaultRetryCount,
-			RetryBackoff:        DefaultRetryBackoff,
-			ConfidenceThreshold: DefaultConfidenceThreshold,
-			MaxPromptSize:       DefaultMaxPromptSize,
-			MaxResponseSize:     DefaultMaxResponseSize,
-			PayloadFormat:       DefaultPayloadFormat,
-		}
+	spec, ok := FindSpec(provider)
+	if !ok {
+		spec, _ = FindSpec(DefaultProvider)
+	}
+	return Config{
+		Provider:            spec.ID,
+		Model:               spec.DefaultModel,
+		BaseURL:             spec.BaseURL,
+		RequestTimeout:      DefaultRequestTimeout,
+		RetryCount:          DefaultRetryCount,
+		RetryBackoff:        DefaultRetryBackoff,
+		ConfidenceThreshold: DefaultConfidenceThreshold,
+		MaxPromptSize:       DefaultMaxPromptSize,
+		MaxResponseSize:     DefaultMaxResponseSize,
+		PayloadFormat:       DefaultPayloadFormat,
 	}
 }
 
-// EffectivePayloadFormat returns the configured payload format, defaulting to
-// TOON when unset (zero-value configs from older callers stay valid).
+// EffectivePayloadFormat returns the configured payload format, defaulting to TOON when unset (zero-value
+// configs from older callers stay valid).
 func (c Config) EffectivePayloadFormat() string {
 	if strings.TrimSpace(c.PayloadFormat) == "" {
 		return DefaultPayloadFormat
@@ -154,20 +82,13 @@ func (c Config) EffectivePayloadFormat() string {
 	return strings.ToLower(strings.TrimSpace(c.PayloadFormat))
 }
 
-// ConfigFromEnv builds the configuration from environment variables over
-// provider defaults. Explicit overrides (CLI flags, struct fields) are applied
-// afterwards by the caller, preserving the documented precedence:
-// flags > environment > defaults.
-//
-// Never silently switches providers or models: an explicitly configured value
-// is used as-is or validation fails.
-//
-// Note: the defaults are selected from AI_PROVIDER, so a provider chosen
-// only via a CLI flag (invisible to this package) must call
-// ApplyProviderDefaults afterwards to pick up that provider's model and
-// base URL defaults.
-func ConfigFromEnv() Config {
-	cfg := Default(os.Getenv(EnvProvider))
+
+// OverlayEnv applies AI_* variables on top of saved settings.
+func OverlayEnv(saved Config) Config {
+	cfg := saved
+	if v := strings.TrimSpace(os.Getenv(EnvProvider)); v != "" && !strings.EqualFold(v, saved.Provider) {
+		cfg = Default(v)
+	}
 	if v := strings.TrimSpace(os.Getenv(EnvProvider)); v != "" {
 		cfg.Provider = strings.ToLower(v)
 	}
@@ -177,7 +98,6 @@ func ConfigFromEnv() Config {
 	if v := strings.TrimSpace(os.Getenv(EnvBaseURL)); v != "" {
 		cfg.BaseURL = v
 	} else if strings.EqualFold(cfg.Provider, "ollama") {
-		// Legacy variable kept for backward compatibility.
 		if v := strings.TrimSpace(os.Getenv(EnvLegacyOllamaBaseURL)); v != "" {
 			cfg.BaseURL = v
 		}
@@ -221,18 +141,9 @@ func ConfigFromEnv() Config {
 	return cfg
 }
 
-// ApplyProviderDefaults re-applies the documented defaults of the given
-// provider for the model and base URL, but only for fields that were not
-// explicitly set through the environment (AI_MODEL, AI_BASE_URL, or the
-// legacy OLLAMA_BASE_URL for Ollama).
-//
-// ConfigFromEnv selects its defaults from AI_PROVIDER, so a provider chosen
-// only via a CLI flag — which this package cannot see — would otherwise keep
-// the Ollama fallback defaults (the documented Ollama model and
-// http://localhost:11434/v1). Callers that override Provider from a flag
-// must call this afterwards so every provider works with its own documented
-// defaults. Explicit flags must be applied after this call to preserve the
-// precedence flags > environment > defaults.
+// ApplyProviderDefaults re-applies the documented defaults of the given provider for the model and base
+// URL, but only for fields that were not explicitly set through the environment (AI_MODEL, AI_BASE_URL, or
+// the legacy OLLAMA_BASE_URL for Ollama).
 func (c Config) ApplyProviderDefaults(provider string) Config {
 	d := Default(provider)
 	if strings.TrimSpace(os.Getenv(EnvModel)) == "" {
@@ -244,8 +155,6 @@ func (c Config) ApplyProviderDefaults(provider string) Config {
 	return c
 }
 
-// baseURLSetFromEnv reports whether a base URL was explicitly configured
-// through AI_BASE_URL or, for Ollama, the legacy OLLAMA_BASE_URL variable.
 func (c Config) baseURLSetFromEnv(provider string) bool {
 	if strings.TrimSpace(os.Getenv(EnvBaseURL)) != "" {
 		return true
@@ -268,8 +177,7 @@ func (e *ConfigError) Error() string {
 // Code implements the coded error contract.
 func (e *ConfigError) Code() ErrorCode { return CodeConfigInvalid }
 
-// Validate checks the configuration in a fixed, deterministic order. The
-// API key value is never included in error output.
+// Validate checks the configuration in a fixed, deterministic order.
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.Provider) == "" {
 		return &ConfigError{Field: "Provider", Value: "", Message: "provider is required"}
@@ -289,7 +197,7 @@ func (c Config) Validate() error {
 		}
 	}
 	if strings.TrimSpace(c.Model) == "" {
-		return &ConfigError{Field: "Model", Value: "", Message: "model is required"}
+		return &ConfigError{Field: "Model", Value: "", Message: "choose a model with `ci ai use`, --model or AI_MODEL"}
 	}
 	if c.RequestTimeout <= 0 {
 		return &ConfigError{
@@ -350,13 +258,11 @@ func (c Config) Validate() error {
 
 var localhostURL = regexp.MustCompile(`^https?://`)
 
-// ValidateBaseURL parses the configured base URL. An empty value is
-// acceptable: each provider falls back to its documented default endpoint at
-// construction. A non-empty value must be a parseable http(s) URL.
+// ValidateBaseURL parses the configured base URL.
 func ValidateBaseURL(raw, provider string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, nil // provider default applied at construction
+		return nil, nil
 	}
 	if !localhostURL.MatchString(trimmed) {
 		return nil, &ConfigError{Field: "BaseURL", Value: trimmed, Message: "base URL must start with http:// or https://"}
@@ -368,8 +274,8 @@ func ValidateBaseURL(raw, provider string) (*url.URL, error) {
 	return parsed, nil
 }
 
-// Sanitized returns a copy of the configuration safe for logs and API
-// metadata: the API key is removed entirely.
+// Sanitized returns a copy of the configuration safe for logs and API metadata: the API key is removed
+// entirely.
 func (c Config) Sanitized() Config {
 	out := c
 	out.APIKey = ""

@@ -6,15 +6,12 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { getConfig } from './config';
 
-// Comparable form of a filesystem path: absolute, forward slashes, and
-// lower-cased on Windows where paths are case-insensitive.
 function normalizePath(p: string): string {
   const abs = path.resolve(p);
   const posix = abs.replace(/\\/g, '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? posix.toLowerCase() : posix;
 }
 
-// isPortOpen reports whether something is already listening on a TCP port.
 function isPortOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.connect({ host: '127.0.0.1', port });
@@ -51,10 +48,8 @@ export interface ResolutionResult {
   // The complete proposed file content after splicing every collision in the
   // conflict region. Read-only; never written to disk by the extension.
   proposedContent: string;
-  // Read-only unified diff of proposedContent vs the current file.
   diff: string;
   score: number;
-  // Every resolution sharing the conflict region; all must be approved before apply.
   regionResolutionIds?: string[];
 }
 
@@ -124,7 +119,7 @@ export class CIServer {
     this.outputChannel.appendLine(`→ Starting CI server on 127.0.0.1:${this.port}...`);
     this.outputChannel.appendLine(`  Binary: ${binaryPath}`);
     this.outputChannel.appendLine(`  Workspace: ${workspaceRoot}`);
-    this.outputChannel.appendLine(`  Provider: ${cfg.provider}`);
+    this.outputChannel.appendLine(`  Provider: ${cfg.provider || 'saved setting'}`);
 
     // Another window (or a standalone `ci serve`) may already own the port.
     // Reuse it only when it serves this workspace; never adopt a server that
@@ -133,14 +128,12 @@ export class CIServer {
       return;
     }
 
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      AI_PROVIDER: cfg.provider,
-    };
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (cfg.provider) {
+      env['AI_PROVIDER'] = cfg.provider;
+    }
     if (cfg.model) {
       env['AI_MODEL'] = cfg.model;
-    } else {
-      delete env['AI_MODEL'];
     }
 
     this.process = cp.spawn(
@@ -166,7 +159,6 @@ export class CIServer {
       this.outputChannel.appendLine(`CI server exited with code ${code}`);
     });
 
-    // Poll for readiness (up to 10 seconds), aborting early if process exits.
     await this.waitForReady(10000);
   }
 
@@ -186,7 +178,7 @@ export class CIServer {
         existingRepo = body?.data?.path;
       }
     } catch {
-      // Nothing answering HTTP on that port.
+      // Best effort: the next step handles the failure.
     } finally {
       clearTimeout(timer);
     }
@@ -220,8 +212,6 @@ export class CIServer {
     return false;
   }
 
-  // compareRefs asks the server for a 3-way comparison of two refs. The server
-  // performs all git and AST work; the extension only renders the summary.
   async compareRefs(ours: string, theirs: string): Promise<MergeRiskSummary | null> {
     if (!this.ready) {
       vscode.window.showWarningMessage('Commitment Issues server is not ready yet. Please wait.');
@@ -268,7 +258,7 @@ export class CIServer {
           return;
         }
       } catch {
-        // Not ready yet
+        // Best effort: the next step handles the failure.
       }
       await new Promise(resolve => setTimeout(resolve, 300));
     }
@@ -387,9 +377,6 @@ export class CIServer {
     }
   }
 
-  // Approve then apply a resolution through the server. The server applies the
-  // combined replacement for the entire conflict region (every sibling
-  // collision), so no collision is silently deleted.
   async approveAndApply(result: ResolutionResult): Promise<boolean> {
     try {
       const idsToApprove = result.regionResolutionIds && result.regionResolutionIds.length > 0
@@ -474,7 +461,7 @@ export class CIServer {
           try {
             proc.kill('SIGKILL');
           } catch {
-            // already exited
+            // Best effort: the next step handles the failure.
           }
           done();
         }
@@ -507,7 +494,7 @@ export class CIServer {
           return result;
         }
       } catch {
-        // not found in PATH
+        // Best effort: the next step handles the failure.
       }
     }
     for (const candidate of localBinCandidates) {

@@ -3,6 +3,7 @@ package semantic
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,11 +18,8 @@ type DiffItem struct {
 	BaseContent  string `json:"base_content,omitempty"`
 	OurContent   string `json:"our_content,omitempty"`
 	TheirContent string `json:"their_content,omitempty"`
-	// File is the source file, used as the second deterministic sort key.
-	File string `json:"file,omitempty"`
-	// Identity is the precise symbol identity (file + scope + kind + name +
-	// signature) when available, falling back to kind:name.
-	Identity string `json:"identity,omitempty"`
+	File         string `json:"file,omitempty"`
+	Identity     string `json:"identity,omitempty"`
 }
 
 type SmartDiffResult struct {
@@ -31,15 +29,13 @@ type SmartDiffResult struct {
 }
 
 type SemanticNode struct {
-	ID    string   `json:"id"`
-	Name  string   `json:"name"`
-	Kind  string   `json:"kind"`
-	Label string   `json:"label"`
-	Line  int      `json:"line,omitempty"`
-	Calls []string `json:"calls,omitempty"`
-	// Identity is the precise symbol key used to keep distinct symbols
-	// (overloads, methods in different classes, scoped symbols) separate.
-	Identity string `json:"identity,omitempty"`
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"`
+	Label    string   `json:"label"`
+	Line     int      `json:"line,omitempty"`
+	Calls    []string `json:"calls,omitempty"`
+	Identity string   `json:"identity,omitempty"`
 }
 
 type SemanticEdge struct {
@@ -56,14 +52,13 @@ type SemanticGraph struct {
 
 type ConflictScope = SemanticGraph
 
-// SymbolIdentity builds a deterministic identity for a code element from its
-// file, enclosing scope, kind, name and signature. When none of the richer
-// fields are present it degrades to the legacy "kind:name" key.
+// SymbolIdentity builds a deterministic identity for a code element from its file, enclosing scope, kind,
+// name and signature.
 func SymbolIdentity(el parser.CodeElement) string {
 	if el.File == "" && el.Scope == "" && el.Signature == "" {
 		return el.Kind + ":" + el.Name
 	}
-	return fmt.Sprintf("%s|%s|%s|%s|%s", el.File, el.Scope, el.Kind, el.Name, el.Signature)
+	return el.File + "|" + el.Scope + "|" + el.Kind + "|" + el.Name + "|" + el.Signature
 }
 
 // DiffKey returns the key used to match a diff item against graph nodes.
@@ -123,8 +118,6 @@ func BuildDiffItem(status string, baseEl, sideEl parser.CodeElement, isOurs bool
 	return item
 }
 
-// elementFile picks the source file for a diff item, preferring the side that
-// actually carries the change and falling back to the base element.
 func elementFile(baseEl, sideEl parser.CodeElement) string {
 	if sideEl.File != "" {
 		return sideEl.File
@@ -132,10 +125,8 @@ func elementFile(baseEl, sideEl parser.CodeElement) string {
 	return baseEl.File
 }
 
-// CompareDiffItems defines the exact deterministic ordering used for every
-// semantic output collection:
-//
-//	identity -> file -> kind -> name -> line -> type
+// CompareDiffItems defines the exact deterministic ordering used for every semantic output collection:
+// identity -> file -> kind -> name -> line -> type
 func CompareDiffItems(a, b DiffItem) int {
 	if c := strings.Compare(a.Identity, b.Identity); c != 0 {
 		return c
@@ -165,8 +156,8 @@ func SortDiffItems(items []DiffItem) {
 	})
 }
 
-// GenerateSmartDiffContext is GenerateSmartDiff with cancellation support so
-// semantic analysis participates in context propagation.
+// GenerateSmartDiffContext is GenerateSmartDiff with cancellation support so semantic analysis participates
+// in context propagation.
 func GenerateSmartDiffContext(ctx context.Context, base, ours, theirs parser.ASTContext) (SmartDiffResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -181,12 +172,11 @@ func GenerateSmartDiffContext(ctx context.Context, base, ours, theirs parser.AST
 	return result, nil
 }
 
-// DeclarationKey matches code elements across signature changes: it uses
-// every stable identity field EXCEPT the signature, so a function whose
-// parameter list was edited on one or both branches keeps a single logical
-// identity (file + scope + kind + name).
+// DeclarationKey matches code elements across signature changes: it uses every stable identity field EXCEPT
+// the signature, so a function whose parameter list was edited on one or both branches keeps a single
+// logical identity (file + scope + kind + name).
 func DeclarationKey(el parser.CodeElement) string {
-	return fmt.Sprintf("%s|%s|%s|%s", el.File, el.Scope, el.Kind, el.Name)
+	return el.File + "|" + el.Scope + "|" + el.Kind + "|" + el.Name
 }
 
 func GenerateSmartDiff(ctx context.Context, base, ours, theirs parser.ASTContext) SmartDiffResult {
@@ -241,15 +231,10 @@ func GenerateSmartDiff(ctx context.Context, base, ours, theirs parser.ASTContext
 		}
 	}
 
-	// Second pass: match declarations whose signature changed, which the
-	// identity-keyed pass above is blind to. When the same declaration (same
-	// file, scope, kind and name) was edited on BOTH sides with differing
-	// results — including signature edits — it is one structural collision,
-	// not a false "delete + independent add" pair.
 	result = reconcileDeclarationCollisions(result, base, ours, theirs)
 
-	// Every collection is emitted in the canonical deterministic order so that
-	// map iteration order can never influence output.
+	// Every collection is emitted in the canonical deterministic order so that map iteration order can never
+	// influence output.
 	SortDiffItems(result.OurChanges)
 	SortDiffItems(result.TheirChanges)
 	SortDiffItems(result.Collisions)
@@ -257,122 +242,63 @@ func GenerateSmartDiff(ctx context.Context, base, ours, theirs parser.ASTContext
 	return result
 }
 
-// reconcileDeclarationCollisions detects structural collisions on
-// declarations where at least one branch modified the signature while the other
-// also modified the body or signature — cases the identity-keyed diff above is
-// blind to (changing a signature changes SymbolIdentity, turning an edit into
-// a base DELETED + new ADDED rather than colliding with the other branch).
-//
-// The precise rule: for a declaration (same file, scope, kind, name), base,
-// ours, and theirs must each hold exactly one element, at least one side must
-// carry a non-base identity, BOTH sides must differ from base content, and the
-// two side elements must differ from each other. That single logical change is
-// reported as ONE collision (Identity = "decl|" + DeclarationKey) and the
-// per-identity ADDED/DELETED/UPDATED entries are removed from both change lists.
 func reconcileDeclarationCollisions(result SmartDiffResult, base, ours, theirs parser.ASTContext) SmartDiffResult {
-	type group struct {
-		base, our, their map[string]parser.CodeElement // identity -> element
-	}
-	decls := make(map[string]*group)
-	ensure := func(k string) *group {
-		g, ok := decls[k]
-		if !ok {
-			g = &group{base: map[string]parser.CodeElement{}, our: map[string]parser.CodeElement{}, their: map[string]parser.CodeElement{}}
-			decls[k] = g
-		}
-		return g
-	}
-	for _, el := range base.Functions {
-		ensure(DeclarationKey(el)).base[SymbolIdentity(el)] = el
-	}
-	for _, el := range ours.Functions {
-		ensure(DeclarationKey(el)).our[SymbolIdentity(el)] = el
-	}
-	for _, el := range theirs.Functions {
-		ensure(DeclarationKey(el)).their[SymbolIdentity(el)] = el
-	}
+	baseDecls := uniqueDeclarations(base.Functions)
+	ourDecls := uniqueDeclarations(ours.Functions)
+	theirDecls := uniqueDeclarations(theirs.Functions)
 
-	// Deterministic iteration: keys sorted ascending.
-	keys := make([]string, 0, len(decls))
-	for k := range decls {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	for _, key := range keys {
-		g := decls[key]
-		if len(g.base) != 1 || len(g.our) != 1 || len(g.their) != 1 {
-			// Overloads, multiple base entries or one-sided declarations are
-			// matched by identity; grouping them differently could merge
-			// genuinely distinct symbols.
+	dropped := make(map[string]struct{})
+	for key, baseEl := range baseDecls {
+		ourEl, theirEl := ourDecls[key], theirDecls[key]
+		if baseEl == nil || ourEl == nil || theirEl == nil {
 			continue
 		}
-		var baseEl, ourEl, theirEl parser.CodeElement
-		for id, el := range g.base {
-			_ = id
-			baseEl = el
-		}
-		var ourNewID, theirNewID string
-		for id, el := range g.our {
-			ourEl = el
-			ourNewID = id
-		}
-		for id, el := range g.their {
-			theirEl = el
-			theirNewID = id
-		}
-		_, ourInBase := g.base[ourNewID]
-		_, theirInBase := g.base[theirNewID]
-		if ourInBase && theirInBase {
-			// Both sides kept the base identity: the identity-keyed pass
-			// already handled any collision or update for this declaration.
+		baseID, ourID, theirID := SymbolIdentity(*baseEl), SymbolIdentity(*ourEl), SymbolIdentity(*theirEl)
+		if ourID == baseID && theirID == baseID {
 			continue
 		}
-		if ourEl.Content == baseEl.Content || theirEl.Content == baseEl.Content {
-			// Only one branch touched this declaration; preserve its ADDED/DELETED entry.
+		if ourEl.Content == baseEl.Content || theirEl.Content == baseEl.Content || ourEl.Content == theirEl.Content {
 			continue
 		}
-		if ourEl.Content == theirEl.Content {
-			continue // both sides converged on the same result
-		}
-
 		result.Collisions = append(result.Collisions, DiffItem{
 			Type: "COLLISION", Kind: ourEl.Kind, Name: ourEl.Name, Line: ourEl.Line,
-			File:        elementFile(baseEl, ourEl),
+			File:        elementFile(*baseEl, *ourEl),
 			BaseContent: baseEl.Content, OurContent: ourEl.Content, TheirContent: theirEl.Content,
 			Identity: "decl|" + key,
 		})
-
-		// Drop the false identity-pass entries this collision replaces: the
-		// base (reported deleted on both sides) and the two add-pairs.
-		dropOurs := map[string]struct{}{SymbolIdentity(baseEl): {}, ourNewID: {}}
-		dropTheirs := map[string]struct{}{SymbolIdentity(baseEl): {}, theirNewID: {}}
-		result.OurChanges = dropIdentityEntries(result.OurChanges, dropOurs, ourEl)
-		result.TheirChanges = dropIdentityEntries(result.TheirChanges, dropTheirs, theirEl)
+		for _, id := range [...]string{baseID, ourID, theirID} {
+			dropped[id] = struct{}{}
+		}
 	}
-
+	if len(dropped) > 0 {
+		isDropped := func(item DiffItem) bool {
+			_, drop := dropped[item.Identity]
+			return drop
+		}
+		result.OurChanges = slices.DeleteFunc(result.OurChanges, isDropped)
+		result.TheirChanges = slices.DeleteFunc(result.TheirChanges, isDropped)
+	}
 	return result
 }
 
-// dropIdentityEntries removes change entries matching one of the given
-// identities, or any entry for the same declaration (kind+name).
-func dropIdentityEntries(items []DiffItem, dropIDs map[string]struct{}, ref parser.CodeElement) []DiffItem {
-	kept := items[:0]
-	for _, item := range items {
-		if _, drop := dropIDs[item.Identity]; drop {
-			continue
+func uniqueDeclarations(elements []parser.CodeElement) map[string]*parser.CodeElement {
+	out := make(map[string]*parser.CodeElement, len(elements))
+	for i := range elements {
+		key := DeclarationKey(elements[i])
+		if current, seen := out[key]; seen {
+			if current != nil && SymbolIdentity(*current) != SymbolIdentity(elements[i]) {
+				out[key] = nil
+				continue
+			}
+			if current == nil {
+				continue
+			}
 		}
-		if strings.EqualFold(item.Kind, ref.Kind) && item.Name == ref.Name {
-			continue
-		}
-		kept = append(kept, item)
+		out[key] = &elements[i]
 	}
-	return kept
+	return out
 }
 
-// callableKind reports whether a symbol kind can carry CALLS edges in the
-// semantic call graph. Methods, constructors and functions are callable;
-// classes, interfaces, structs, enums, modules, files and variables are not.
 func callableKind(kind string) bool {
 	switch strings.ToLower(kind) {
 	case "function", "method", "constructor":
@@ -382,7 +308,6 @@ func callableKind(kind string) bool {
 	}
 }
 
-// callableKind is the SemanticNode method form of callableKind.
 func (n SemanticNode) callableKind() bool {
 	return callableKind(n.Kind)
 }
@@ -390,10 +315,6 @@ func (n SemanticNode) callableKind() bool {
 func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 	result := SemanticGraph{Nodes: []SemanticNode{}, Edges: []SemanticEdge{}}
 	nodeByKey := make(map[string]SemanticNode)
-	// funcByName indexes callable nodes by their lowercase bare name. Because
-	// methods like toString()/render()/close() exist in many classes, a bare
-	// name is ambiguous; we keep every candidate so edge resolution can be
-	// scope-aware instead of picking an arbitrary same-named method.
 	funcByName := make(map[string][]SemanticNode)
 
 	for _, fn := range ctx.Functions {
@@ -427,9 +348,6 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 		nodeByKey[node.Identity] = node
 	}
 
-	// scopeByNodeID maps a callable node's ID to the scope it was declared in
-	// (its enclosing class/namespace/file), so call resolution can prefer a
-	// callee in the SAME scope over an unrelated same-named method elsewhere.
 	scopeByNodeID := make(map[string]string, len(ctx.Functions))
 	for _, fn := range ctx.Functions {
 		scopeByNodeID[semanticNodeIDFor(fn)] = strings.ToLower(fn.Scope)
@@ -449,11 +367,9 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 			}
 			target, ok := resolveCallTarget(candidates, callerScope, scopeByNodeID)
 			if !ok {
-				// Ambiguous bare name with no same-scope match: skip rather than
-				// draw a false edge between unrelated classes.
 				continue
 			}
-			edgeID := fmt.Sprintf("%s__CALLS__%s", sourceID, target.ID)
+			edgeID := sourceID + "__CALLS__" + target.ID
 			if _, exists := edgeSeen[edgeID]; exists {
 				continue
 			}
@@ -467,21 +383,11 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 		}
 	}
 
-	// Emit nodes and edges in a stable order so graph-derived results are
-	// independent of map iteration order.
 	sortSemanticGraph(&result)
 
 	return result
 }
 
-// resolveCallTarget picks the best callee for a call made from callerScope.
-// Resolution order:
-//  1. exactly one candidate in the SAME scope as the caller (the common case:
-//     a method calling another method of its own class);
-//  2. exactly one candidate overall (unambiguous global function);
-//  3. otherwise the call is ambiguous and no edge is drawn — matching a bare
-//     method name like toString() to an arbitrary unrelated class would be a
-//     false structural edge.
 func resolveCallTarget(candidates []SemanticNode, callerScope string, scopeByNodeID map[string]string) (SemanticNode, bool) {
 	var sameScope []SemanticNode
 	for _, c := range candidates {
@@ -531,15 +437,11 @@ func MergeSemanticGraphs(graphs ...SemanticGraph) SemanticGraph {
 	return merged
 }
 
-// sortSemanticGraph orders nodes and edges by ID for deterministic output.
 func sortSemanticGraph(g *SemanticGraph) {
 	sort.SliceStable(g.Nodes, func(i, j int) bool { return g.Nodes[i].ID < g.Nodes[j].ID })
 	sort.SliceStable(g.Edges, func(i, j int) bool { return g.Edges[i].ID < g.Edges[j].ID })
 }
 
-// nodeDeclarationKey derives the "decl|<DeclarationKey>" lookup key from a graph
-// node's Identity so declaration-reconciled collisions match any variant of
-// that declaration's signature in the merged graph.
 func nodeDeclarationKey(node SemanticNode) string {
 	if node.Identity == "" {
 		return ""
@@ -588,14 +490,8 @@ func ComputeConflictScope(graph SemanticGraph, collisions []DiffItem) ConflictSc
 	scopeNodes := make(map[string]SemanticNode)
 	scopeEdges := make(map[string]SemanticEdge)
 
-	// Seed traversal from every collision, regardless of symbol kind (functions,
-	// methods, constructors, classes, variables, files and future kinds).
-	//
-	// When a collision carries a precise identity, only that precise identity is
-	// used — there is no fallback to kind:name, because falling back could match
-	// an unrelated same-named symbol from another scope/file. Fallback to the
-	// legacy kind:name key is only permitted when the collision itself lacks a
-	// precise identity, which keeps the old behaviour for legacy/simple elements.
+	// Seed traversal from every collision, regardless of symbol kind (functions, methods, constructors,
+	// classes, variables, files and future kinds).
 	seedCollisions := append([]DiffItem(nil), collisions...)
 	sort.SliceStable(seedCollisions, func(i, j int) bool {
 		return CompareDiffItems(seedCollisions[i], seedCollisions[j]) < 0
@@ -605,13 +501,10 @@ func ComputeConflictScope(graph SemanticGraph, collisions []DiffItem) ConflictSc
 		if strings.HasPrefix(collision.Identity, "decl|") {
 			roots = nodesByDeclKey[collision.Identity]
 		} else if collision.Identity != "" {
-			// Precise identity from the collision must match exactly.
 			if root, found := nodeByKey[collision.Identity]; found {
 				roots = []SemanticNode{root}
 			}
 		} else {
-			// Collision has no identity: use DiffKey(collision) first, then fall
-			// back to the legacy kind:name key for the collision.
 			if root, found := nodeByKey[DiffKey(collision)]; found {
 				roots = []SemanticNode{root}
 			} else if root, found := nodeByKey[semanticNodeKey(collision.Kind, collision.Name)]; found {
@@ -663,7 +556,6 @@ func ComputeConflictScope(graph SemanticGraph, collisions []DiffItem) ConflictSc
 		edges = append(edges, edge)
 	}
 
-	// Deterministic ordering regardless of map iteration order.
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
 	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
 
@@ -674,13 +566,15 @@ func semanticNodeKey(kind, name string) string {
 	return strings.ToLower(kind) + ":" + name
 }
 
+var idReplacer = strings.NewReplacer("/", "_", "\\", "_", ":", "_", ".", "_", " ", "_")
+
 func semanticNodeID(kind, name string) string {
-	return strings.ToLower(kind) + "__" + strings.NewReplacer("/", "_", "\\", "_", ":", "_", ".", "_", " ", "_").Replace(name)
+	return strings.ToLower(kind) + "__" + idReplacer.Replace(name)
 }
 
-// semanticNodeIDFor builds a graph node ID from an element's full identity so
-// that duplicate names in different files/scopes/signatures stay distinct,
-// while degrading to the legacy ID when no richer metadata is present.
+// semanticNodeIDFor builds a graph node ID from an element's full identity so that duplicate names in
+// different files/scopes/signatures stay distinct, while degrading to the legacy ID when no richer metadata
+// is present.
 func semanticNodeIDFor(el parser.CodeElement) string {
 	if el.File == "" && el.Scope == "" && el.Signature == "" {
 		return semanticNodeID(el.Kind, el.Name)

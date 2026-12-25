@@ -1,39 +1,38 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 
 	"CommitIssues/internal/engine"
 
 	"github.com/spf13/cobra"
 )
 
+var scanJSON bool
+
 var scanCmd = &cobra.Command{
 	Use:   "scan [path]",
-	Short: "Scan directory for Git merge conflicts",
+	Short: "List conflicted files",
+	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Default uniformly to the current directory.
-		targetPath := "."
-		if len(args) > 0 {
-			targetPath = args[0]
-		}
-		scanRoot := engine.ResolveScanRoot(targetPath)
-		fmt.Printf("Scanning for Git repositories under: %s\n\n", scanRoot)
-
-		conflictsByRepo, repoRoots, err := engine.FindConflicts(cmd.Context(), scanRoot)
+		conflicts, repos, err := engine.FindConflicts(cmd.Context(), engine.ResolveScanRoot(pathArg(args)))
 		if err != nil {
 			return err
 		}
-
-		for _, repoRoot := range repoRoots {
-			conflicts := conflictsByRepo[repoRoot]
-			if len(conflicts) == 0 {
-				fmt.Printf("%s: No conflicts\n", repoRoot)
+		if scanJSON {
+			return json.NewEncoder(os.Stdout).Encode(conflicts)
+		}
+		for _, repo := range repos {
+			files := conflicts[repo]
+			if len(files) == 0 {
+				fmt.Printf("%s: no conflicts\n", repo)
 				continue
 			}
-			fmt.Printf("%s: %d conflicted file(s)\n", repoRoot, len(conflicts))
-			for _, file := range conflicts {
-				fmt.Printf("  - %s\n", file)
+			fmt.Printf("%s: %d conflicted file(s)\n", repo, len(files))
+			for _, file := range files {
+				fmt.Printf("  %s\n", file)
 			}
 		}
 		return nil
@@ -41,5 +40,6 @@ var scanCmd = &cobra.Command{
 }
 
 func init() {
+	scanCmd.Flags().BoolVar(&scanJSON, "json", false, "Print machine-readable output")
 	rootCmd.AddCommand(scanCmd)
 }

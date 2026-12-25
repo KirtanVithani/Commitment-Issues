@@ -7,16 +7,6 @@ import (
 	"strings"
 )
 
-// CheckProvider runs actionable pre-flight health checks before any
-// generation:
-//
-//   - the provider is supported and the configuration is valid,
-//   - for Ollama: the server is reachable and the requested model exists,
-//   - for Gemini/Groq: the API key is present,
-//   - base URLs are valid,
-//   - unsupported providers fail clearly.
-//
-// API keys never appear in returned errors. Every failure is typed.
 func CheckProvider(ctx context.Context, cfg Config, client *http.Client) error {
 	if err := ctx.Err(); err != nil {
 		return AsError(err)
@@ -25,23 +15,20 @@ func CheckProvider(ctx context.Context, cfg Config, client *http.Client) error {
 		return NewError(CodeConfigInvalid, false, "%v", err)
 	}
 
-	switch strings.ToLower(cfg.Provider) {
-	case "ollama":
-		return checkOllama(ctx, cfg, client)
-	case "gemini", "groq":
-		if strings.TrimSpace(cfg.APIKey) == "" {
-			return NewError(CodeAPIKeyMissing, false,
-				"%s requires an API key; set AI_API_KEY or --key", cfg.Provider)
-		}
-		return nil
-	default:
+	spec, ok := FindSpec(cfg.Provider)
+	switch {
+	case !ok:
 		return NewError(CodeProviderUnsupported, false,
 			"unsupported AI provider %q; available: %s", cfg.Provider, strings.Join(ListProviders(), ", "))
+	case spec.ID == "ollama":
+		return checkOllama(ctx, cfg, client)
+	case spec.NeedsKey && strings.TrimSpace(cfg.APIKey) == "":
+		return NewError(CodeAPIKeyMissing, false,
+			"%s requires an API key; add one in Settings, set AI_API_KEY or pass --key", spec.ID)
 	}
+	return nil
 }
 
-// ollamaServerRoot derives the native Ollama API root from the configured
-// (possibly OpenAI-compatible) base URL: http://host:11434/v1 -> http://host:11434.
 func ollamaServerRoot(baseURL string) string {
 	root := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if root == "" {
@@ -53,8 +40,8 @@ func ollamaServerRoot(baseURL string) string {
 	return root
 }
 
-// normalizeOllamaModel treats an untagged model as the implicit ":latest" tag
-// so that "qwen2" and "qwen2:latest" compare equal.
+// normalizeOllamaModel treats an untagged model as the implicit ":latest" tag so that "qwen2" and
+// "qwen2:latest" compare equal.
 func normalizeOllamaModel(model string) string {
 	model = strings.TrimSpace(model)
 	if !strings.Contains(model, ":") {
@@ -76,7 +63,6 @@ func checkOllama(ctx context.Context, cfg Config, client *http.Client) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// Unreachable endpoint: transient, actionable, typed.
 		return WrapError(CodeProviderUnavailable, true, err,
 			"Ollama is not reachable at %s (is it running?)", root)
 	}

@@ -1,16 +1,3 @@
-// Package toon implements an encoder for TOON (Token-Oriented Object
-// Notation, github.com/toon-format/toon) — a compact, LLM-friendly
-// serialization covering spec sections 1–4:
-//
-//   - objects              → `key: value` lines, 2-space indent, json tags honored
-//   - uniform struct slices → tabular `key[N]{f1,f2,…}:` + CSV rows
-//   - primitive slices      → `key[N]: v1,v2,…`
-//   - non-uniform slices    → `- ` item lines
-//
-// Strings are emitted plain when safe and JSON-style quoted+escaped when they
-// contain a newline, quote, comma, colon or braces. The output is fully
-// deterministic: struct field order follows declaration order and map keys are
-// sorted. There is intentionally no decoder — providers answer JSON.
 package toon
 
 import (
@@ -22,8 +9,7 @@ import (
 	"strings"
 )
 
-// Marshal encodes v as TOON. Top-level structs emit one `key: value` line per
-// exported field; other top-level values encode inline.
+// Marshal encodes v as TOON.
 func Marshal(v any) (string, error) {
 	var b strings.Builder
 	rv := deref(reflect.ValueOf(v))
@@ -59,19 +45,18 @@ func deref(v reflect.Value) reflect.Value {
 	return v
 }
 
-// encodeObject writes every exported field of rv at the given indent level.
 func encodeObject(b *strings.Builder, rv reflect.Value, indent int) error {
 	t := rv.Type()
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
 		if field.PkgPath != "" {
-			continue // unexported
+			continue
 		}
 		if jsonTagOmitted(field) {
 			continue
 		}
 		if jsonOmitEmpty(field) && isEmptyValue(rv.Field(i)) {
-			continue // mirrors encoding/json: drop empty tagged fields
+			continue
 		}
 		if err := encodeField(b, jsonFieldName(field), rv.Field(i), indent); err != nil {
 			return err
@@ -101,7 +86,6 @@ func jsonFieldName(f reflect.StructField) string {
 	return name
 }
 
-// jsonOmitEmpty reports whether the field carries ",omitempty".
 func jsonOmitEmpty(f reflect.StructField) bool {
 	tag, ok := f.Tag.Lookup("json")
 	if !ok {
@@ -115,8 +99,6 @@ func jsonOmitEmpty(f reflect.StructField) bool {
 	return false
 }
 
-// isEmptyValue mirrors encoding/json's omitempty notion of emptiness for the
-// value kinds TOON emits (empty strings/slices/maps, nil pointers, false).
 func isEmptyValue(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.String:
@@ -132,7 +114,6 @@ func isEmptyValue(v reflect.Value) bool {
 	}
 }
 
-// encodeField writes one `name: value` (or nested) line for a struct field.
 func encodeField(b *strings.Builder, name string, val reflect.Value, indent int) error {
 	header := pad(indent) + name
 	rv := deref(val)
@@ -164,10 +145,8 @@ func encodeField(b *strings.Builder, name string, val reflect.Value, indent int)
 	}
 }
 
-// encodeSliceField picks the compact representation for a slice-valued field.
 func encodeSliceField(b *strings.Builder, header string, rv reflect.Value, indent int) error {
 	length := rv.Len()
-	// Deref pointer elements so *[N]T behaves like []T.
 	if length > 0 && rv.Index(0).Kind() == reflect.Ptr {
 		elems := make([]reflect.Value, 0, length)
 		for i := 0; i < length; i++ {
@@ -204,7 +183,6 @@ func encodeSliceField(b *strings.Builder, header string, rv reflect.Value, inden
 	return encodeListFallback(b, header, rv, indent)
 }
 
-// encodeElems handles slices of pointers after they were dereferenced.
 func encodeElems(b *strings.Builder, header string, elems []reflect.Value, indent int) error {
 	if len(elems) == 0 {
 		b.WriteString(header + "[0]:\n")
@@ -231,8 +209,6 @@ func encodeElems(b *strings.Builder, header string, elems []reflect.Value, inden
 	return nil
 }
 
-// encodeTabular writes the `key[N]{f1,f2,…}:` form followed by one CSV row
-// per element. This is where TOON saves the most tokens.
 func encodeTabular(b *strings.Builder, header string, rv reflect.Value, fields []int, indent int) error {
 	elemType := rv.Type().Elem()
 	b.WriteString(header + "[" + strconv.Itoa(rv.Len()) + "]{")
@@ -249,7 +225,6 @@ func encodeTabular(b *strings.Builder, header string, rv reflect.Value, fields [
 		for _, idx := range fields {
 			fv := deref(elem.Field(idx))
 			if fv.IsValid() && (fv.Kind() == reflect.Slice || fv.Kind() == reflect.Array) {
-				// Omitempty slice columns verified empty by tabularFieldsFor.
 				cells = append(cells, "")
 				continue
 			}
@@ -264,7 +239,6 @@ func encodeTabular(b *strings.Builder, header string, rv reflect.Value, fields [
 	return nil
 }
 
-// encodeListFallback writes the non-uniform `- ` item form.
 func encodeListFallback(b *strings.Builder, header string, rv reflect.Value, indent int) error {
 	b.WriteString(header + "[" + strconv.Itoa(rv.Len()) + "]:\n")
 	for i := 0; i < rv.Len(); i++ {
@@ -275,8 +249,6 @@ func encodeListFallback(b *strings.Builder, header string, rv reflect.Value, ind
 	return nil
 }
 
-// encodeListItem writes one `- ` item; struct items put their first field on
-// the dash line and the rest under it.
 func encodeListItem(b *strings.Builder, header string, elem reflect.Value, indent int) error {
 	itemPad := pad(indent + 1)
 	e := deref(elem)
@@ -344,8 +316,6 @@ func encodeListItem(b *strings.Builder, header string, elem reflect.Value, inden
 	return nil
 }
 
-// encodeNested writes a nested object/slice/map value under an already
-// emitted header line.
 func encodeNested(b *strings.Builder, rv reflect.Value, indent int) error {
 	switch rv.Kind() {
 	case reflect.Struct:
@@ -381,7 +351,6 @@ func encodeNested(b *strings.Builder, rv reflect.Value, indent int) error {
 	}
 }
 
-// encodeMap writes a map as a nested object with deterministically sorted keys.
 func encodeMap(b *strings.Builder, rv reflect.Value, indent int) error {
 	keys := make([]string, 0, rv.Len())
 	byKey := make(map[string]reflect.Value, rv.Len())
@@ -401,7 +370,6 @@ func encodeMap(b *strings.Builder, rv reflect.Value, indent int) error {
 	return nil
 }
 
-// encodeInline renders a scalar (string, number, bool) on one line.
 func encodeInline(v reflect.Value) (string, error) {
 	if !v.IsValid() {
 		return "", nil
@@ -422,7 +390,6 @@ func encodeInline(v reflect.Value) (string, error) {
 	}
 }
 
-// isScalarType reports whether t encodes inline (string/number/bool).
 func isScalarType(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.String, reflect.Bool,
@@ -435,12 +402,6 @@ func isScalarType(t reflect.Type) bool {
 	}
 }
 
-// tabularFieldsFor returns the field indices usable as fixed tabular columns
-// for THIS slice value, or nil when the tabular form does not apply.
-//
-// A column qualifies when it is scalar-encodable, or when it is an omitempty
-// slice-of-scalars whose value is empty in EVERY row (e.g. CodeElement.Calls);
-// such columns are emitted as empty cells so the row shape stays uniform.
 func tabularFieldsFor(rv reflect.Value) []int {
 	if rv.Len() == 0 {
 		return nil
@@ -464,11 +425,10 @@ func tabularFieldsFor(rv reflect.Value) []int {
 			idx = append(idx, i)
 			continue
 		}
-		// Tolerate omitempty slice-of-scalar columns when empty everywhere.
 		if jsonOmitEmpty(f) && ft.Kind() == reflect.Slice && isScalarType(ft.Elem()) {
 			for row := 0; row < rv.Len(); row++ {
 				if rv.Index(row).Field(i).Len() > 0 {
-					return nil // a row carries calls: tabular is not safe
+					return nil
 				}
 			}
 			idx = append(idx, i)
@@ -482,9 +442,6 @@ func tabularFieldsFor(rv reflect.Value) []int {
 	return idx
 }
 
-// escapeString emits plain text when safe, JSON-quoted text when the value
-// contains a newline, quote, comma, colon, brace, carriage return or has
-// leading/trailing whitespace.
 func escapeString(s string) string {
 	if !needsQuoting(s) {
 		return s

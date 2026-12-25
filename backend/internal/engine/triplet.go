@@ -14,8 +14,6 @@ import (
 	verification "CommitIssues/internal/verification"
 )
 
-// resolveTripletCollision and checkTripletProvider are package-level seams so
-// tests can exercise multi-collision assembly without contacting a provider.
 var (
 	resolveTripletCollision = ai.ResolveCollisionWithRetry
 	checkTripletProvider    = ai.CheckProvider
@@ -23,27 +21,15 @@ var (
 
 // TripletResult is the outcome of resolving a conflict from three-way file content.
 type TripletResult struct {
-	// Resolution is the complete merged file content, built by splicing each
-	// collision's replacement into its original location in "ours".
-	Resolution string
-	// VerificationScore is the deterministic score of Resolution.
+	Resolution        string
 	VerificationScore int
-	// UnifiedDiff is the informational diff between ours and Resolution.
-	UnifiedDiff string
-	// Collisions and Resolved report how many structural collisions were
-	// found and how many replacements were assembled.
-	Collisions int
-	Resolved   int
+	UnifiedDiff       string
+	Collisions        int
+	Resolved          int
 }
 
-// ResolveFileTriplet resolves a conflict from three raw file contents
-// (base, ours, theirs) without requiring an existing git repository or working tree.
-// This is the direct entry point for git mergetool drivers.
-//
-// Every structural collision is resolved, not just the first one. Resolutions
-// are spliced into the original "ours" content so non-colliding functions and
-// statements are always preserved. If any replacement cannot be located
-// exactly, the function fails instead of returning a partial file.
+// ResolveFileTriplet resolves a conflict from three raw file contents (base, ours, theirs) without
+// requiring an existing git repository or working tree.
 func ResolveFileTriplet(ctx context.Context, filename, base, ours, theirs string, cfg Config) (*TripletResult, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("config invalid: %w", err)
@@ -52,7 +38,6 @@ func ResolveFileTriplet(ctx context.Context, filename, base, ours, theirs string
 		return nil, fmt.Errorf("AI config invalid: %w", err)
 	}
 
-	// Parse versions into ASTContext
 	baseASTData, baseErr := parser.ParseAndExtract(filename, []byte(base))
 	if base != "" && baseErr != nil {
 		return nil, fmt.Errorf("parse base %s: %w", filename, baseErr)
@@ -66,7 +51,6 @@ func ResolveFileTriplet(ctx context.Context, filename, base, ours, theirs string
 		return nil, fmt.Errorf("parse theirs %s: %w", filename, theirErr)
 	}
 
-	// Build semantic diff
 	smartDiff := semantic.GenerateSmartDiff(ctx, baseASTData, ourASTData, theirASTData)
 
 	conflictRegion := git.ConflictRegion{
@@ -94,7 +78,6 @@ func ResolveFileTriplet(ctx context.Context, filename, base, ours, theirs string
 		return nil, err
 	}
 
-	// Build semantic graph & conflict scope
 	ourSemanticGraph := semantic.BuildSemanticGraph(ourASTData)
 	theirSemanticGraph := semantic.BuildSemanticGraph(theirASTData)
 	mergedSemanticGraph := semantic.MergeSemanticGraphs(ourSemanticGraph, theirSemanticGraph)
@@ -158,8 +141,6 @@ func countLines(content string) int {
 	return strings.Count(trimmed, "\n") + 1
 }
 
-// buildTripletDiff renders a small informational diff without importing the
-// patch package's private diff helper.
 func buildTripletDiff(filename, before, after string) string {
 	if before == after {
 		return ""

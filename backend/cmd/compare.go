@@ -26,9 +26,9 @@ Automatically resolves the merge base, extracts file trees, detects additions,
 deletions, renames, and binary files, and executes AST semantic collision analysis.
 
 Examples:
-  CommitIssues compare --repo . --ours feature-a --theirs feature-b
-  CommitIssues compare --repo . --base main --ours branch-a --theirs branch-b
-  CommitIssues compare --repo ./repoA --other-repo ./repoB --ours main --theirs main --json`,
+  ci compare --repo . --ours feature-a --theirs feature-b
+  ci compare --repo . --base main --ours branch-a --theirs branch-b
+  ci compare --repo ./repoA --other-repo ./repoB --ours main --theirs main --json`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if compareOurs == "" || compareTheirs == "" {
 			return fmt.Errorf("both --ours and --theirs flags are required")
@@ -53,7 +53,6 @@ Examples:
 			return enc.Encode(result)
 		}
 
-		// Human-readable summary output
 		fmt.Printf("=== Hypothetical Merge Comparison ===\n")
 		fmt.Printf("Repository: %s\n", result.Repo1)
 		if result.Repo2 != "" {

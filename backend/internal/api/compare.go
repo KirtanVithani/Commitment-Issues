@@ -106,16 +106,7 @@ func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 
 		result, err := compare.CompareCommits(r.Context(), opts)
 		if err != nil {
-			errMsg := err.Error()
-			if strings.Contains(errMsg, "failed to resolve merge base") {
-				writeError(w, http.StatusBadRequest, "COMPARE_NO_MERGE_BASE", errMsg)
-				return
-			}
-			if strings.Contains(errMsg, "failed to resolve") || strings.Contains(errMsg, "not found") {
-				writeError(w, http.StatusBadRequest, "COMPARE_REF_INVALID", errMsg)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, "COMPARE_ERROR", errMsg)
+			writeCompareError(w, err)
 			return
 		}
 
@@ -131,4 +122,16 @@ func registerCompareHandlers(mux *http.ServeMux, run *runstate.Run) {
 			Data:    result,
 		})
 	})
+}
+
+func writeCompareError(w http.ResponseWriter, err error) {
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "failed to resolve merge base"):
+		writeError(w, http.StatusBadRequest, "COMPARE_NO_MERGE_BASE", message)
+	case strings.Contains(message, "failed to resolve"), strings.Contains(message, "not found"):
+		writeError(w, http.StatusBadRequest, "COMPARE_REF_INVALID", message)
+	default:
+		writeError(w, http.StatusInternalServerError, "COMPARE_ERROR", message)
+	}
 }

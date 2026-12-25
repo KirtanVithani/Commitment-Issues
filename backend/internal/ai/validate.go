@@ -10,33 +10,14 @@ import (
 	semantic "CommitIssues/internal/semantic"
 )
 
-// aiResolutionWire mirrors AIResolutionResponse with pointer fields so that a
-// *missing* field is distinguishable from an explicit empty/zero value during
-// schema validation. The canonical provider response is:
-//
-//	{"explanation": string, "suggested_code": string}
-//
-// confidence_score is tolerated when a provider emits it anyway (legacy
-// prompt or non-compliant model) but is NOT required and is NOT used for any
-// gating decision; the deterministic local verification score in
-// internal/verification governs suggestion status instead.
-// Unknown fields are ignored. camelCase API translation happens explicitly at
-// the API boundary; the internal schema is snake_case only.
+// aiResolutionWire mirrors AIResolutionResponse with pointer fields so that a *missing* field is
+// distinguishable from an explicit empty/zero value during schema validation.
 type aiResolutionWire struct {
 	Explanation     *string `json:"explanation"`
 	SuggestedCode   *string `json:"suggested_code"`
 	ConfidenceScore *int    `json:"confidence_score,omitempty"`
 }
 
-// ValidateResponse enforces the canonical response schema:
-//   - explanation: required, non-empty
-//   - suggested_code: required, non-empty (for successful resolutions)
-//
-// confidence_score is optional and merely range-clamped when present; it is
-// never used for gating (see internal/verification).
-//
-// Invalid responses are typed, non-retryable errors: no amount of retrying
-// fixes a schema violation.
 func ValidateResponse(res *AIResolutionResponse) error {
 	if res == nil {
 		return NewError(CodeSchemaInvalid, false, "provider returned no resolution")
@@ -53,15 +34,17 @@ func ValidateResponse(res *AIResolutionResponse) error {
 	return nil
 }
 
-// parseJSONResponse parses raw provider text into a validated
-// AIResolutionResponse. It tolerates fenced ```json blocks, which small local
-// models frequently emit despite the response_format instruction.
 func parseJSONResponse(rawText string) (*AIResolutionResponse, error) {
 	rawText = strings.TrimSpace(rawText)
 	rawText = strings.TrimPrefix(rawText, "```json")
 	rawText = strings.TrimPrefix(rawText, "```")
 	rawText = strings.TrimSuffix(rawText, "```")
 	rawText = strings.TrimSpace(rawText)
+	if !strings.HasPrefix(rawText, "{") {
+		if start, end := strings.Index(rawText, `{"`), strings.LastIndexByte(rawText, '}'); start >= 0 && end > start {
+			rawText = rawText[start : end+1]
+		}
+	}
 	if rawText == "" {
 		return nil, NewError(CodeEmptyResponse, false, "provider returned empty content")
 	}
@@ -89,8 +72,6 @@ func parseJSONResponse(rawText string) (*AIResolutionResponse, error) {
 	return res, nil
 }
 
-// cleanSuggestedCode strips accidental markdown code block fences (e.g. ```go\n...```)
-// that LLMs often emit inside JSON fields.
 func cleanSuggestedCode(code string) string {
 	s := strings.TrimSpace(code)
 	if strings.HasPrefix(s, "```") {
@@ -107,19 +88,13 @@ func cleanSuggestedCode(code string) string {
 	return code
 }
 
-// ResolveCollisionWithRetry executes one collision resolution with the
-// configured retry policy: bounded attempts, bounded exponential backoff and
-// a per-attempt request timeout. Cancellation and deadline expiration are
-// never retried; only transient transport/HTTP failures are.
+// ResolveCollisionWithRetry executes one collision resolution with the configured retry policy: bounded
+// attempts, bounded exponential backoff and a per-attempt request timeout.
 func ResolveCollisionWithRetry(ctx context.Context, cfg Config, resolver Resolver, collision semantic.DiffItem, promptCtx promptcontext.PromptContextIR) (*AIResolutionResponse, error) {
-	// Cancellation and deadline expiry return the raw context errors so that
-	// callers keep the Phase 1 contract (errors.Is(err, context.Canceled)).
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	// Prompt size is enforced before any network traffic so oversized
-	// contexts fail fast with a typed, actionable error.
 	if len(promptCtx.Context) > cfg.MaxPromptSize {
 		return nil, NewError(CodePromptTooLarge, false,
 			"prompt context of %d bytes exceeds the configured maximum of %d bytes (AI_MAX_PROMPT_BYTES)",
@@ -132,7 +107,6 @@ func ResolveCollisionWithRetry(ctx context.Context, cfg Config, resolver Resolve
 			return nil, err
 		}
 		if attempt > 0 {
-			// Cancellation during the backoff must abort the retry loop.
 			timer := time.NewTimer(BackoffDelay(cfg.RetryBackoff, attempt))
 			select {
 			case <-ctx.Done():
@@ -153,8 +127,7 @@ func ResolveCollisionWithRetry(ctx context.Context, cfg Config, resolver Resolve
 			return res, nil
 		}
 
-		// Parent cancellation/deadline always wins over a provider error and
-		// is returned raw (never retried).
+		// Parent cancellation/deadline always wins over a provider error and is returned raw (never retried).
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}

@@ -1,8 +1,5 @@
-# Normalize all text files to LF on check-in so Windows checkouts do not
-# produce CRLF/gofmt churn.
 * text=auto eol=lf
 
-# Explicit source/text types (kept LF for tooling stability).
 *.go text eol=lf
 *.js text eol=lf
 *.jsx text eol=lf

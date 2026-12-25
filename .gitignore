@@ -13,6 +13,9 @@ docs/
 .DS_Store
 dist/
 coverage/
+node_modules/
+/commitment-issues
 frontend/dist/
 vscode-extension/out/
 backend/internal/webui/dist/
+Claude outputs/

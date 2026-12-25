@@ -12,32 +12,20 @@ import (
 )
 
 // NewClient builds an HTTP client bounded by the configured request timeout.
-// The context passed to each request additionally bounds every single attempt.
 func NewClient(cfg Config) *http.Client {
 	return &http.Client{Timeout: cfg.RequestTimeout}
 }
 
-// maxErrorBody limits how much of an error response body is echoed into
-// error messages, keeping typed errors small and free of huge payloads.
 const maxErrorBody = 512
 
-// performRequest executes an HTTP request against a provider and returns the
-// (bounded) response body. Non-2xx statuses become typed errors with the
-// plan's retryability classification:
-//
-//   - retryable: 429, 500, 502, 503, 504
-//   - non-retryable: everything else (authentication, bad request, ...)
-//
-// The request body is an optional JSON payload built by the caller.
 func performRequest(ctx context.Context, client *http.Client, req *http.Request, provider string, maxResponseSize int, apiKey string) ([]byte, error) {
 	if client == nil {
 		client = &http.Client{Timeout: DefaultRequestTimeout}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// url.Error carries the full URL (including query credentials for
-		// some providers); redactWithSecret strips any credentials, including
-		// the configured API key.
+		// url.Error carries the full URL (including query credentials for some providers); redactWithSecret strips
+		// any credentials, including the configured API key.
 		return nil, asErrorWithSecret(err, apiKey)
 	}
 	defer resp.Body.Close()
@@ -59,13 +47,11 @@ func performRequest(ctx context.Context, client *http.Client, req *http.Request,
 		}
 		// The provider may echo the rejected key back in its body: never leak it.
 		message := redactWithSecret(fmt.Sprintf("%s API error (%d): %s", provider, resp.StatusCode, snippet), apiKey)
-		return nil, &Error{Code: CodeHTTPError, Retryable: retryable, Message: message}
+		return nil, &Error{Code: CodeHTTPError, Retryable: retryable, Message: message, Status: resp.StatusCode}
 	}
 	return body, nil
 }
 
-// readBodyLimited reads an HTTP body, rejecting responses that exceed the
-// configured maximum size with a typed, non-retryable error.
 func readBodyLimited(r io.Reader, maxBytes int) ([]byte, error) {
 	limited := io.LimitReader(r, int64(maxBytes)+1)
 	body, err := io.ReadAll(limited)
@@ -78,7 +64,6 @@ func readBodyLimited(r io.Reader, maxBytes int) ([]byte, error) {
 	return body, nil
 }
 
-// postJSON is the shared request builder for OpenAI-compatible providers.
 func postJSON(ctx context.Context, url string, payload any) (*http.Request, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -86,15 +71,12 @@ func postJSON(ctx context.Context, url string, payload any) (*http.Request, erro
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
-		// Request construction errors can embed the URL (and credentials).
 		return nil, NewError(CodeConfigInvalid, false, "%v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	return req, nil
 }
 
-// extractMessageContent pulls the assistant message content from an
-// OpenAI-compatible chat completion response.
 func extractMessageContent(body []byte, provider string) (string, error) {
 	var parsed struct {
 		Choices []struct {
@@ -116,8 +98,8 @@ func extractMessageContent(body []byte, provider string) (string, error) {
 	return content, nil
 }
 
-// BackoffDelay returns the bounded exponential backoff before retry attempt
-// n (1-based): base * 2^(n-1), capped at MaxRetryBackoff.
+// BackoffDelay returns the bounded exponential backoff before retry attempt n (1-based): base * 2^(n-1),
+// capped at MaxRetryBackoff.
 func BackoffDelay(base time.Duration, attempt int) time.Duration {
 	if base <= 0 {
 		base = DefaultRetryBackoff

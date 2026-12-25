@@ -1,13 +1,4 @@
 // Package validation runs user-configured post-apply validation commands.
-//
-// Phase 8 constraints:
-//   - Commands must come from an explicit allow-list; never from AI output.
-//   - Working directory is restricted to the repository root.
-//   - The environment is sanitized to a minimal, safe set.
-//   - Each run has a timeout and can be cancelled via context.
-//   - stdout+stderr are captured and truncated to a configurable size limit.
-//   - The exit code, output, duration, and typed status are all returned.
-//   - A validation failure never automatically reverts the applied change.
 package validation
 
 import (
@@ -24,8 +15,6 @@ import (
 	"CommitIssues/internal/resolutions"
 )
 
-// Status constants mirror the resolutions package validation statuses so the
-// validation package stays free of import cycles when used by the apply layer.
 const (
 	StatusNotRun    = resolutions.ValidationNotRun
 	StatusRunning   = resolutions.ValidationRunning
@@ -35,46 +24,24 @@ const (
 	StatusCancelled = resolutions.ValidationCancelled
 )
 
-// DefaultTimeout is the maximum duration for a validation command when the
-// caller does not specify one.
 const DefaultTimeout = 2 * time.Minute
 
-// DefaultOutputLimit is the maximum number of bytes captured from stdout+stderr
-// combined, per validation run.
-const DefaultOutputLimit = 1 << 20 // 1 MiB
+const DefaultOutputLimit = 1 << 20
 
 // Config holds the validation runner configuration for one repository.
 type Config struct {
-	// AllowList is the explicit set of command names (base name or absolute
-	// path) that may be executed. An empty allow-list means validation is
-	// disabled; the runner returns StatusNotRun immediately.
 	AllowList []string
-	// Command is the specific command name and args to execute for post-apply
-	// validation. If empty, AllowList[0] is used.
-	Command []string
-	// WorkDir is the directory in which the command runs. If empty, the
-	// repository root is used. The runner rejects any WorkDir outside the
-	// repository root.
-	WorkDir string
-	// RepoRoot is the canonical repository root used to enforce the WorkDir
-	// restriction.
-	RepoRoot string
-	// Timeout is the maximum allowed duration per command. If zero,
-	// DefaultTimeout is used.
-	Timeout time.Duration
+	Command   []string
+	WorkDir   string
+	RepoRoot  string
+	Timeout   time.Duration
 	// OutputLimit is the maximum bytes captured from combined stdout+stderr.
 	// If zero, DefaultOutputLimit is used.
 	OutputLimit int
-	// Env is the explicit environment for the command. If nil, a sanitized
-	// minimal environment is used (PATH only, no HOME, USER, etc.).
-	Env []string
+	Env         []string
 }
 
-// ConfigFromEnv builds a Config from environment variables:
-// - VALIDATION_ALLOWLIST (comma or space separated)
-// - VALIDATION_COMMAND (whitespace separated command and args)
-// - VALIDATION_TIMEOUT (e.g. 30s)
-// - VALIDATION_OUTPUT_LIMIT (in bytes)
+// ConfigFromEnv reads VALIDATION_COMMAND, VALIDATION_ALLOWLIST, VALIDATION_TIMEOUT and VALIDATION_OUTPUT_LIMIT.
 func ConfigFromEnv() Config {
 	cfg := Config{}
 	if raw := strings.TrimSpace(os.Getenv("VALIDATION_ALLOWLIST")); raw != "" {
@@ -104,17 +71,13 @@ func ConfigFromEnv() Config {
 
 // Result is the outcome of one validation run.
 type Result struct {
-	// Status is one of the Status* constants above.
-	Status string
-	// ExitCode is the process exit code (0 on success, >0 on failure, -1 if
-	// not applicable).
+	Status   string
 	ExitCode int
 	// Output is the combined, truncated stdout+stderr.
-	Output string
-	// Duration is the wall-clock execution time.
+	Output   string
 	Duration time.Duration
-	// ErrorMessage carries a redacted, human-readable failure summary when
-	// Status is StatusFailed, StatusTimedOut or StatusCancelled.
+	// ErrorMessage carries a redacted, human-readable failure summary when Status is StatusFailed,
+	// StatusTimedOut or StatusCancelled.
 	ErrorMessage string
 }
 
@@ -123,9 +86,7 @@ type Runner struct {
 	cfg Config
 }
 
-// NewRunner returns a Runner for the given config. It validates the config and
-// returns an error for unsafe settings (WorkDir outside RepoRoot, unknown
-// command, etc.).
+// NewRunner returns a Runner for the given config.
 func NewRunner(cfg Config) (*Runner, error) {
 	if cfg.RepoRoot == "" {
 		return nil, fmt.Errorf("validation: RepoRoot must not be empty")
@@ -157,17 +118,11 @@ func NewRunner(cfg Config) (*Runner, error) {
 	return &Runner{cfg: cfg}, nil
 }
 
-// Run executes the named command with args in the configured working directory,
-// honoring context cancellation and the configured timeout.
-//
-// command must be in the allow-list; otherwise the run is rejected with a
-// descriptive error and Status=StatusFailed (never panics). The command is
-// looked up via exec.LookPath within the sanitized environment — AI output
-// is never accepted as a command name.
+// Run executes the named command with args in the configured working directory, honoring context
+// cancellation and the configured timeout.
 func (r *Runner) Run(ctx context.Context, command string, args []string) Result {
 	start := time.Now()
 
-	// Allow-list enforcement.
 	if !r.isAllowed(command) {
 		return Result{
 			Status:       StatusFailed,
@@ -177,7 +132,6 @@ func (r *Runner) Run(ctx context.Context, command string, args []string) Result 
 		}
 	}
 
-	// Apply timeout on top of any existing deadline.
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	defer cancel()
 
@@ -206,7 +160,6 @@ func (r *Runner) Run(ctx context.Context, command string, args []string) Result 
 		}
 	}
 
-	// Distinguish between context cancellation, timeout, and process failure.
 	if ctx.Err() != nil {
 		status := StatusCancelled
 		msg := "validation command was cancelled"
@@ -236,9 +189,6 @@ func (r *Runner) Run(ctx context.Context, command string, args []string) Result 
 	}
 }
 
-// isAllowed reports whether command is in the allow-list. It compares the base
-// name of the command to the base name of each allow-list entry so that both
-// "go" and "/usr/local/go/bin/go" match an allow-list entry of "go".
 func (r *Runner) isAllowed(command string) bool {
 	if len(r.cfg.AllowList) == 0 {
 		return false
@@ -252,22 +202,12 @@ func (r *Runner) isAllowed(command string) bool {
 	return false
 }
 
-// windowsOnlyEnvKeys are the variables Windows child processes cannot run
-// without: without SystemRoot/COMSPEC the C runtime cannot locate kernel32
-// through the loader, and without TEMP/TMP tools that touch temp files
-// (go build cache, node-gyp, pip) fail with obscure loader or cache errors.
-// They carry no credentials, so preserving them leaks nothing.
 var windowsOnlyEnvKeys = []string{
 	"SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP",
 	"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
 	"SYSTEMDRIVE", "PROGRAMFILES", "PATHEXT",
 }
 
-// buildEnv returns the sanitized environment for the validation command. If
-// the config specifies an explicit Env, it is used verbatim. Otherwise a
-// minimal, non-credential-bearing environment is constructed: PATH plus, on
-// Windows, the OS-critical variables standard toolchains require to even
-// start (Windows wipes of SystemRoot/TEMP break go, node, python and git).
 func (r *Runner) buildEnv() []string {
 	if r.cfg.Env != nil {
 		return r.cfg.Env
@@ -294,10 +234,8 @@ func (r *Runner) outputLimit() int {
 	return DefaultOutputLimit
 }
 
-// baseName returns the base name of a command (last path component, without
-// extension on Windows).
+// baseName returns the base name of a command (last path component, without extension on Windows).
 func baseName(command string) string {
-	// Use strings.Split to handle both / and \ separators.
 	parts := strings.FieldsFunc(command, func(r rune) bool { return r == '/' || r == '\\' })
 	if len(parts) == 0 {
 		return command
@@ -308,20 +246,6 @@ func baseName(command string) string {
 	return base
 }
 
-// truncate clips s to at most limit bytes, appending a truncation notice.
-func truncate(s string, limit int) string {
-	if len(s) <= limit {
-		return s
-	}
-	notice := fmt.Sprintf("\n[output truncated at %d bytes]", limit)
-	if limit <= len(notice) {
-		return notice
-	}
-	return s[:limit-len(notice)] + notice
-}
-
-// limitedWriter wraps an io.Writer and stops accepting bytes once the limit
-// is reached. Writes beyond the limit are silently dropped and tracked.
 type limitedWriter struct {
 	w         *bytes.Buffer
 	limit     int
@@ -332,7 +256,7 @@ type limitedWriter struct {
 func (lw *limitedWriter) Write(p []byte) (int, error) {
 	if lw.n >= lw.limit {
 		lw.truncated = true
-		return len(p), nil // silently drop
+		return len(p), nil
 	}
 	remaining := lw.limit - lw.n
 	if len(p) > remaining {
@@ -341,5 +265,5 @@ func (lw *limitedWriter) Write(p []byte) (int, error) {
 	}
 	n, err := lw.w.Write(p)
 	lw.n += n
-	return len(p), err // report all bytes consumed to avoid spurious errors
+	return len(p), err
 }

@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,10 +19,7 @@ import (
 	promptcontext "CommitIssues/internal/context"
 	"CommitIssues/internal/fileutil"
 	git "CommitIssues/internal/git"
-	graph "CommitIssues/internal/graph"
 	parser "CommitIssues/internal/parser"
-	prompt "CommitIssues/internal/prompt"
-	report "CommitIssues/internal/report"
 	"CommitIssues/internal/patch"
 	"CommitIssues/internal/resolutions"
 	"CommitIssues/internal/runstate"
@@ -28,14 +27,11 @@ import (
 	verification "CommitIssues/internal/verification"
 )
 
-// FileOutcome is the result of processing a single conflicted file. Errors are
-// always structured (see *FileError) so a single bad file cannot terminate the
-// whole run.
+// FileOutcome is the result of processing a single conflicted file.
 type FileOutcome struct {
-	File       string
-	Output     string
-	ReportPath string
-	Err        error
+	File   string
+	Output string
+	Err    error
 }
 
 // RunResult summarizes one repository processing pass.
@@ -43,10 +39,9 @@ type RunResult struct {
 	RunID      string
 	Repository string
 	Duration   time.Duration
-	// Outcomes preserves deterministic file order.
-	Outcomes  []FileOutcome
-	Succeeded []FileOutcome
-	Failed    []FileOutcome
+	Outcomes   []FileOutcome
+	Succeeded  []FileOutcome
+	Failed     []FileOutcome
 }
 
 // Summary renders a deterministic, human-readable run summary.
@@ -98,7 +93,6 @@ func ResolveScanRoot(argPath string) string {
 	if err != nil {
 		return "."
 	}
-	// Walk up to find git repository root or project root.
 	curr := cwd
 	for {
 		if info, err := os.Stat(filepath.Join(curr, ".git")); err == nil && info.IsDir() {
@@ -116,8 +110,8 @@ func ResolveScanRoot(argPath string) string {
 	return cwd
 }
 
-// FindConflicts returns a map of repoRoot -> conflicted files plus the
-// deterministically sorted repository roots.
+// FindConflicts returns a map of repoRoot -> conflicted files plus the deterministically sorted repository
+// roots.
 func FindConflicts(ctx context.Context, scanRoot string) (map[string][]string, []string, error) {
 	repoRoots, err := git.FindGitRepositoryRoots(ctx, scanRoot)
 	if err != nil {
@@ -136,8 +130,8 @@ func FindConflicts(ctx context.Context, scanRoot string) (map[string][]string, [
 		}
 		conflictedFiles, err := git.GetConflictedFiles(ctx, repoRoot)
 		if err != nil {
-			// A discovery failure (Git error, filesystem error, cancellation) must
-			// never be reported as a successful scan.
+			// A discovery failure (Git error, filesystem error, cancellation) must never be reported as a successful
+			// scan.
 			return nil, nil, err
 		}
 		if len(conflictedFiles) == 0 {
@@ -149,7 +143,6 @@ func FindConflicts(ctx context.Context, scanRoot string) (map[string][]string, [
 			absRepoRoot = repoRoot
 		}
 
-		// If scanRoot is a subdirectory of repoRoot, filter files.
 		relScan, relErr := filepath.Rel(absRepoRoot, absScanRoot)
 		if relErr == nil && relScan != "." && !strings.HasPrefix(relScan, "..") {
 			var filtered []string
@@ -186,12 +179,7 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dm%ds", minutes, seconds)
 }
 
-// ProcessRepository analyzes every conflicted file in a repository using a
-// bounded, cancellation-aware worker pool.
-//
-// A single file failure is collected as a structured per-file error and never
-// terminates the run. Terminal errors are returned only for invalid
-// configuration, fatal initialization failure, cancellation or timeout.
+// ProcessRepository analyzes every conflicted file with a bounded worker pool.
 func ProcessRepository(ctx context.Context, run *runstate.Run, repoRoot string, conflictedFiles []string, cfg Config, runAI bool) (*RunResult, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -202,287 +190,217 @@ func ProcessRepository(ctx context.Context, run *runstate.Run, repoRoot string, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// One AST cache per run: incremental reuse within the run, no shared
-	// state across runs. Config is passed by value, so this stays local.
 	if cfg.ASTCache == nil {
 		cfg.ASTCache = cache.NewDefault()
 	}
-
-	// Load the README once per repository before the worker pool so every
-	// file in this repo sees the same excerpt without redundant I/O.
-	// Missing README and disabled config both produce an empty string — no
-	// README section is rendered and the prompt budget is unaffected.
-	if run != nil && cfg.ReadmeContext {
-		excerpt, _, readmeErr := promptcontext.LoadReadmeContext(repoRoot, cfg.ReadmeMaxBytes)
-		if readmeErr != nil {
-			debugPrintf("[analyze] repo %s: README load error (non-fatal): %v\n", repoRoot, readmeErr)
+	if run != nil {
+		excerpt := ""
+		if cfg.ReadmeContext {
+			var err error
+			if excerpt, _, err = promptcontext.LoadReadmeContext(repoRoot, cfg.ReadmeMaxBytes); err != nil {
+				debugPrintf("[analyze] repo %s: README skipped: %v\n", repoRoot, err)
+			}
 		}
 		run.RegisterReadme(repoRoot, excerpt)
-	} else if run != nil {
-		// Feature disabled: register an empty excerpt so workers can read
-		// consistently via run.Readme() without a missing-key branch.
-		run.RegisterReadme(repoRoot, "")
 	}
 
-	files := append([]string(nil), conflictedFiles...)
-	sort.Strings(files)
-
-	result := &RunResult{RunID: runID(run), Repository: repoRoot}
-	outcomes := make([]FileOutcome, len(files))
-	for i, file := range files {
-		outcomes[i] = FileOutcome{File: file}
-	}
-
+	files := slices.Sorted(slices.Values(conflictedFiles))
 	start := time.Now()
-	debugPrintf("[analyze] repo %s: starting %d file(s) in parallel (max concurrency=%d)\n", repoRoot, len(files), cfg.MaxConcurrency)
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, cfg.MaxConcurrency)
-
-	for i, file := range files {
-		wg.Add(1)
-		go func(idx int, target string) {
-			defer wg.Done()
-
-			// Acquire the semaphore, but abandon immediately on cancellation
-			// so no new work is scheduled and no worker blocks forever.
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				outcomes[idx] = FileOutcome{File: target, Err: ctx.Err()}
-				return
-			}
-			defer func() { <-sem }()
-
-			outcomes[idx] = ProcessConflictFile(ctx, run, repoRoot, target, cfg, runAI)
-		}(i, file)
+	snapshot, err := git.NewSnapshot(ctx, repoRoot, files)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		debugPrintf("[analyze] repo %s: batch read unavailable: %v\n", repoRoot, err)
 	}
+
+	result := &RunResult{RunID: runID(run), Repository: repoRoot, Outcomes: make([]FileOutcome, len(files))}
+	var wg sync.WaitGroup
+	next := make(chan int)
+	for range min(cfg.MaxConcurrency, max(len(files), 1)) {
+		wg.Go(func() {
+			for i := range next {
+				if err := ctx.Err(); err != nil {
+					result.Outcomes[i] = FileOutcome{File: files[i], Err: err}
+					continue
+				}
+				result.Outcomes[i] = processFile(ctx, run, repoRoot, files[i], cfg, runAI, snapshot)
+				if cfg.OnFile != nil {
+					cfg.OnFile(result.Outcomes[i])
+				}
+			}
+		})
+	}
+	for i := range files {
+		next <- i
+	}
+	close(next)
 	wg.Wait()
 	result.Duration = time.Since(start)
 
-	result.Outcomes = outcomes
-	for _, outcome := range outcomes {
+	for _, outcome := range result.Outcomes {
 		if outcome.Err != nil {
 			result.Failed = append(result.Failed, outcome)
 		} else {
 			result.Succeeded = append(result.Succeeded, outcome)
 		}
 	}
-
-	if run != nil {
-		analyses := run.AnalysesFor(repoRoot)
-		if len(analyses) > 0 {
-			fileASTs := make(map[string]parser.ASTContext, len(analyses))
-			for _, a := range analyses {
-				fileASTs[a.File] = a.OurAST
-			}
-			table := semantic.BuildRepoSymbolTable(fileASTs)
-			repoGraph := semantic.BuildRepoGraph(fileASTs)
-			run.RegisterSymbolTable(repoRoot, table)
-			run.RegisterRepoGraph(repoRoot, repoGraph)
-		}
-	}
-
-	debugPrintf("[analyze] repo %s: finished in %s\n", repoRoot, formatDuration(result.Duration))
-
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	return result, nil
+	return result, ctx.Err()
 }
 
-
-// ProcessConflictFile runs AST extraction, semantic diff, graphing and
-// optionally AI resolution for a single conflicted file.
+// ProcessConflictFile analyzes a single conflicted file.
 func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targetFile string, cfg Config, runAI bool) FileOutcome {
-	start := time.Now()
-	debugPrintf("[analyze] file %s: starting processing\n", targetFile)
+	return processFile(ctx, run, repoRoot, targetFile, cfg, runAI, nil)
+}
 
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "\n--- Conflict: %s ---\n", targetFile)
-
+func processFile(ctx context.Context, run *runstate.Run, repoRoot, targetFile string, cfg Config, runAI bool, snapshot *git.Snapshot) FileOutcome {
+	outcome := FileOutcome{File: targetFile}
+	fail := func(code ErrorCode, err error) FileOutcome {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			outcome.Err = ctxErr
+		} else {
+			outcome.Err = &FileError{File: targetFile, ErrCode: code, Err: err}
+		}
+		return outcome
+	}
 	if err := ctx.Err(); err != nil {
-		return FileOutcome{File: targetFile, Output: buf.String(), Err: err}
+		return fail(CodeCancelled, err)
 	}
 
-	conflictData, err := git.ExtractConflictVersions(ctx, repoRoot, targetFile)
+	var (
+		data git.ConflictData
+		err  error
+	)
+	if snapshot != nil {
+		data, err = snapshot.Versions(targetFile)
+	} else {
+		data, err = git.ExtractConflictVersions(ctx, repoRoot, targetFile)
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return FileOutcome{File: targetFile, Output: buf.String(), Err: ctxErr}
-		}
 		code := CodeFileExtract
-		var missingStage *git.MissingStageError
-		if errors.As(err, &missingStage) {
+		if missing := new(git.MissingStageError); errors.As(err, &missing) {
 			code = CodeGitStage
 		}
-		return FileOutcome{File: targetFile, Output: buf.String(), Err: &FileError{File: targetFile, ErrCode: code, Err: err}}
+		return fail(code, err)
 	}
-	debugPrintf("[analyze] file %s: extracted versions in %s (source=%s, regions=%d)\n",
-		targetFile, formatDuration(time.Since(start)), conflictData.Source, len(conflictData.Regions))
-	fmt.Fprintln(&buf, "Successfully extracted Base, Ours, and Theirs code.")
 
-	lang := parser.GetLanguageForFile(targetFile)
-	baseASTData := parser.ASTContext{Functions: []parser.CodeElement{}, Variables: []parser.CodeElement{}}
-	ourASTData := parser.ASTContext{Functions: []parser.CodeElement{}, Variables: []parser.CodeElement{}}
-	theirASTData := parser.ASTContext{Functions: []parser.CodeElement{}, Variables: []parser.CodeElement{}}
+	absPath := filepath.Join(repoRoot, filepath.FromSlash(data.FileName))
+	onDisk, diskErr := fileutil.InspectFile(absPath)
+	if diskErr != nil {
+		debugPrintf("[analyze] file %s: %v\n", targetFile, diskErr)
+	}
 
-	// Defensive fallback for direct callers bypassing ProcessRepository:
-	// a per-call cache, never a package-global one.
+	asts, err := parseVersions(ctx, cfg, repoRoot, data)
+	if err != nil {
+		return fail(CodeFileParse, err)
+	}
+	base, ours, theirs := asts[0], asts[1], asts[2]
+
+	diff, err := semantic.GenerateSmartDiffContext(ctx, base, ours, theirs)
+	if err != nil {
+		return fail(CodeInternal, err)
+	}
+	scope := semantic.ComputeConflictScope(
+		semantic.MergeSemanticGraphs(semantic.BuildSemanticGraph(ours), semantic.BuildSemanticGraph(theirs)),
+		diff.Collisions,
+	)
+	summary := "Repository root: " + repoRoot
+	promptCtx := promptcontext.ApplyTargetBudget(
+		promptcontext.BuildPromptContext(summary, readmeExcerpt(run, repoRoot), []string{data.FileName}, scope, ours, theirs),
+		cfg.AITargetPromptTokens,
+	)
+
+	regions := onDisk.Regions
+	if data.Source == git.SourceInline {
+		regions = data.Regions
+	}
+	analysis := promptcontext.FileAnalysis{
+		Repository:          repoRoot,
+		File:                data.FileName,
+		RepositorySummary:   summary,
+		PromptContext:       promptCtx,
+		BaseAST:             base,
+		OurAST:              ours,
+		TheirAST:            theirs,
+		SmartDiff:           diff,
+		Kind:                data.Kind,
+		Staged:              data.Source == git.SourceStaged,
+		Base:                data.BaseVersion,
+		Ours:                data.OurVersion,
+		Theirs:              data.TheirVersion,
+		Lines:               onDisk.Lines,
+		Binary:              onDisk.Binary,
+		ContentHash:         onDisk.ContentHash,
+		ConflictRegions:     regions,
+		RegionContextHashes: onDisk.RegionHashes,
+		ParserVersion:       fileutil.ParserVersion,
+		AnalysisTimestamp:   time.Now().UTC(),
+	}
+	if run != nil {
+		run.RegisterAnalysis(repoRoot, analysis)
+	}
+
+	var report bytes.Buffer
+	writeSummary(&report, analysis)
+	if runAI {
+		if err := runAIResolution(ctx, run, repoRoot, absPath, &report, targetFile, diff, promptCtx, cfg); err != nil {
+			outcome.Output = report.String()
+			return fail(CodeInternal, err)
+		}
+	}
+	outcome.Output = report.String()
+	return outcome
+}
+
+func parseVersions(ctx context.Context, cfg Config, repoRoot string, data git.ConflictData) ([3]parser.ASTContext, error) {
+	var (
+		asts [3]parser.ASTContext
+		errs [3]error
+		wg   sync.WaitGroup
+	)
+	if !parser.IsSupportedLanguage(data.FileName) {
+		return asts, nil
+	}
 	astCache := cfg.ASTCache
 	if astCache == nil {
 		astCache = cache.NewDefault()
 	}
-
-	if lang != nil {
-		var err error
-		ourASTData, _, err = astCache.GetOrParse(ctx, repoRoot, targetFile, []byte(conflictData.OurVersion))
-		if err != nil {
-			return FileOutcome{File: targetFile, Output: buf.String(), Err: &FileError{File: targetFile, ErrCode: CodeFileParse, Err: err}}
+	for i, source := range [...]string{data.BaseVersion, data.OurVersion, data.TheirVersion} {
+		if source == "" {
+			continue
 		}
-		theirASTData, _, err = astCache.GetOrParse(ctx, repoRoot, targetFile, []byte(conflictData.TheirVersion))
-		if err != nil {
-			return FileOutcome{File: targetFile, Output: buf.String(), Err: &FileError{File: targetFile, ErrCode: CodeFileParse, Err: err}}
-		}
-		if conflictData.BaseVersion != "" {
-			baseASTData, _, err = astCache.GetOrParse(ctx, repoRoot, targetFile, []byte(conflictData.BaseVersion))
-			if err != nil {
-				// A missing/failed base version is not fatal: base may legitimately be
-				// empty for add/add style conflicts.
-				debugPrintf("[analyze] file %s: base parse skipped: %v\n", targetFile, err)
+		wg.Go(func() {
+			asts[i], _, errs[i] = astCache.GetOrParse(ctx, repoRoot, data.FileName, []byte(source))
+			if errors.Is(errs[i], parser.ErrBinaryFile) || errors.Is(errs[i], parser.ErrFileTooLarge) {
+				errs[i] = nil
 			}
-		}
-		debugPrintf("[analyze] file %s: parsed ASTs in %s\n", targetFile, formatDuration(time.Since(start)))
-
-		report.PrintASTContext(&buf, "OUR", ourASTData)
-		report.PrintASTContext(&buf, "THEIR", theirASTData)
-	} else {
-		debugPrintf("[analyze] file %s: unsupported language, using text fallback\n", targetFile)
-		fmt.Fprintf(&buf, "File %s has unsupported language grammar; using text fallback.\n", targetFile)
-	}
-
-	smartDiff, err := semantic.GenerateSmartDiffContext(ctx, baseASTData, ourASTData, theirASTData)
-	if err != nil {
-		return FileOutcome{File: targetFile, Output: buf.String(), Err: &FileError{File: targetFile, ErrCode: CodeInternal, Err: err}}
-	}
-	debugPrintf("[analyze] file %s: generated smart diff in %s (collisions=%d, ours=%d, theirs=%d)\n",
-		targetFile, formatDuration(time.Since(start)), len(smartDiff.Collisions), len(smartDiff.OurChanges), len(smartDiff.TheirChanges))
-
-	ourSemanticGraph := semantic.BuildSemanticGraph(ourASTData)
-	theirSemanticGraph := semantic.BuildSemanticGraph(theirASTData)
-	mergedSemanticGraph := semantic.MergeSemanticGraphs(ourSemanticGraph, theirSemanticGraph)
-	conflictScope := semantic.ComputeConflictScope(mergedSemanticGraph, smartDiff.Collisions)
-
-	promptCtx := promptcontext.BuildPromptContext(
-		fmt.Sprintf("Repository root: %s", repoRoot),
-		readmeExcerpt(run, repoRoot),
-		[]string{conflictData.FileName},
-		conflictScope,
-		ourASTData,
-		theirASTData,
-	)
-	// Soft prompt budget: trim auxiliary context (README → functions →
-	// variables) without ever touching the collision payload.
-	promptCtx = promptcontext.ApplyTargetBudget(promptCtx, cfg.AITargetPromptTokens)
-
-	payload := prompt.AIRequestPayload{
-		FileName:     conflictData.FileName,
-		BaseCode:     conflictData.BaseVersion,
-		OurCode:      conflictData.OurVersion,
-		TheirCode:    conflictData.TheirVersion,
-		OurASTData:   ourASTData,
-		TheirASTData: theirASTData,
-		SmartDiff:    smartDiff,
-	}
-	jsonBytes, err := prompt.MarshalAIRequestPayload(payload)
-	if err != nil {
-		fmt.Fprintf(&buf, "Failed to marshal AI request payload for %s: %v\n", payload.FileName, err)
-	} else {
-		report.PrintPayloadJSON(&buf, payload, jsonBytes)
-	}
-
-	// Register run-scoped state only once every deterministic input is computed.
-	// All keys are repository-safe so identical relative paths in different
-	// repositories never overwrite one another.
-	if run != nil {
-		run.RegisterPromptContext(repoRoot, conflictData.FileName, promptCtx)
-		run.RegisterGraph(repoRoot, conflictData.FileName, graph.BuildCyGraph(repoRoot, conflictData.FileName, smartDiff, conflictScope))
-
-		// ── Phase 2: compute working-tree hashes and capture conflict regions ──
-		var (
-			contentHash         string
-			regionContextHashes map[string]string
-			wtRegions           []git.ConflictRegion
-		)
-		absFilePath := filepath.Join(repoRoot, targetFile)
-		if ch, rh, hashErr := fileutil.RegionContextHashesForFile(absFilePath); hashErr == nil {
-			contentHash = ch
-			regionContextHashes = rh
-		} else {
-			debugPrintf("[analyze] file %s: Phase 2 hash skipped: %v\n", targetFile, hashErr)
-		}
-		// Use the regions already parsed from the on-disk file when source is
-		// inline. For staged files, re-read the working-tree copy (which still
-		// has markers at apply time) for accurate region capture.
-		if conflictData.Source == git.SourceInline {
-			wtRegions = conflictData.Regions
-		} else if data, readErr := os.ReadFile(absFilePath); readErr == nil {
-			wtRegions = git.ParseConflictRegions(string(data)).Regions
-		}
-
-		run.RegisterAnalysis(repoRoot, promptcontext.FileAnalysis{
-			Repository:          repoRoot,
-			File:                conflictData.FileName,
-			RepositorySummary:   fmt.Sprintf("Repository root: %s", repoRoot),
-			PromptContext:       promptCtx,
-			BaseAST:             baseASTData,
-			OurAST:              ourASTData,
-			TheirAST:            theirASTData,
-			SmartDiff:           smartDiff,
-			ContentHash:         contentHash,
-			ConflictRegions:     wtRegions,
-			RegionContextHashes: regionContextHashes,
-			ParserVersion:       fileutil.ParserVersion,
-			AnalysisTimestamp:   time.Now().UTC(),
 		})
 	}
-
-	var reportPath string
-	if jsonBytes != nil && run != nil {
-		reportPath = run.SaveReport(repoRoot, conflictData.FileName, jsonBytes)
-		if reportPath == "" {
-			fmt.Fprintf(&buf, "Warning: failed to cache report for %s\n", conflictData.FileName)
-		}
-	}
-
-	report.PrintDiffReport(&buf, smartDiff)
-
-	if runAI {
-		if err := runAIResolution(ctx, run, repoRoot, filepath.Join(repoRoot, targetFile), &buf, targetFile, smartDiff, promptCtx, cfg); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return FileOutcome{File: targetFile, Output: buf.String(), Err: ctxErr}
-			}
-			return FileOutcome{File: targetFile, Output: buf.String(), Err: &FileError{File: targetFile, ErrCode: CodeInternal, Err: err}}
-		}
-
-		// The cached report is intentionally retained after AI resolution: it
-		// is part of the run's audit trail (suggestions and resolutions
-		// reference the analysis snapshot). Reports are run-scoped and bounded
-		// by the number of conflicted files in the run.
-	}
-
-	debugPrintf("[analyze] file %s: finished in %s\n", targetFile, formatDuration(time.Since(start)))
-	return FileOutcome{File: targetFile, Output: buf.String(), ReportPath: reportPath}
+	wg.Wait()
+	return asts, errors.Join(errs[1], errs[2])
 }
 
-// runAIResolution resolves each collision in order, honoring cancellation,
-// applying the configured health check, per-request timeout and retry policy,
-// and recording every outcome as a run-scoped suggestion.
+func writeSummary(w io.Writer, a promptcontext.FileAnalysis) {
+	fmt.Fprintf(w, "\n%s\n", a.File)
+	switch a.Kind {
+	case git.KindDeletedByOurs:
+		fmt.Fprintln(w, "  deleted on our side, changed on theirs")
+	case git.KindDeletedByTheirs:
+		fmt.Fprintln(w, "  changed on our side, deleted on theirs")
+	case git.KindAddAdd:
+		fmt.Fprintln(w, "  added on both sides")
+	}
+	fmt.Fprintf(w, "  %d conflict region(s), %d symbol collision(s), %d change(s) on ours, %d on theirs\n",
+		len(a.ConflictRegions), len(a.SmartDiff.Collisions), len(a.SmartDiff.OurChanges), len(a.SmartDiff.TheirChanges))
+	for _, c := range a.SmartDiff.Collisions {
+		fmt.Fprintf(w, "    %-11s %s (line %d)\n", strings.ToLower(c.Kind), c.Name, c.Line)
+	}
+}
+
 func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePath string, buf *bytes.Buffer, targetFile string, smartDiff semantic.SmartDiffResult, promptCtx promptcontext.PromptContextIR, cfg Config) error {
 	debugPrintf("[analyze] file %s: starting AI resolution for %d collision(s) via %s\n", targetFile, len(smartDiff.Collisions), cfg.AI.Provider)
 	fmt.Fprintf(buf, "\nInitializing AI Provider: %s (model: %s)...\n", cfg.AI.Provider, cfg.AI.Model)
 
-	// The engine-level confidence threshold governs the pipeline; keep the
-	// shared AI config in sync so suggestion statuses use one source.
 	aiConfig := cfg.AI
 	aiConfig.ConfidenceThreshold = cfg.ConfidenceThreshold
 
@@ -497,7 +415,6 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 		return nil
 	}
 
-	// Provider health check before generation: typed and actionable.
 	if err := ai.CheckProvider(ctx, aiConfig, nil); err != nil {
 		debugPrintf("[analyze] file %s: AI provider health check failed: %v\n", targetFile, err)
 		fmt.Fprintf(buf, "AI provider unavailable: %v\n", err)
@@ -553,11 +470,6 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 			} else {
 				item.Resolution = *res
 				item.Status = runstate.StatusComplete
-				// Local deterministic verification replaces the (deprecated)
-				// AI self-reported confidence gating per docs/design_decisions.md.
-				// Verification needs the FULL proposed file (not the bare snippet)
-				// so its syntax check parses real code instead of an isolated
-				// fragment; build it by splicing the replacement into the region.
 				verificationRes := verification.EvaluateReplacement(targetFile, res.SuggestedCode, proposedFileFor(absFilePath, region, res.SuggestedCode), region)
 				cachedVerification = &verificationRes
 				item.Verification = &verificationRes
@@ -608,11 +520,6 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 			continue
 		}
 
-		// Local deterministic verification replaces the (deprecated) AI
-		// self-reported confidence per docs/design_decisions.md. The conflict
-		// region is matched from the stored analysis when one exists; an empty
-		// region short-circuits the content-size sanity checks. The full proposed
-		// file is built so the syntax check is meaningful.
 		var verificationRes verification.Result
 		if cachedVerification != nil {
 			verificationRes = *cachedVerification
@@ -669,14 +576,6 @@ func runID(run *runstate.Run) string {
 	return run.ID
 }
 
-// proposedFileFor reads the working-tree file at absFilePath, splices the
-// replacement into the given conflict region, and returns the full resulting
-// file content. It is used by deterministic verification so its syntax check
-// runs against a complete file rather than an isolated code fragment.
-//
-// When the file cannot be read, the region is empty, or the splice fails, it
-// falls back to the replacement snippet so verification still produces a
-// verdict (the caller's region-level checks remain valid either way).
 func proposedFileFor(absFilePath string, region git.ConflictRegion, replacement string) string {
 	if absFilePath == "" || region.EndLine < region.StartLine {
 		return replacement
@@ -692,9 +591,6 @@ func proposedFileFor(absFilePath string, region git.ConflictRegion, replacement 
 	return proposed
 }
 
-// readmeExcerpt retrieves the README excerpt registered for a repository by
-// ProcessRepository. Returns an empty string when run is nil (direct test
-// callers that bypass ProcessRepository) or when no excerpt was stored.
 func readmeExcerpt(run *runstate.Run, repoRoot string) string {
 	if run == nil {
 		return ""
@@ -702,4 +598,3 @@ func readmeExcerpt(run *runstate.Run, repoRoot string) string {
 	excerpt, _ := run.Readme(repoRoot)
 	return excerpt
 }
-

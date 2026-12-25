@@ -7,8 +7,4 @@ import (
 	"CommitIssues/internal/webui"
 )
 
-func init() {
-	fsys := webui.FS()
-	api.SetStaticFS(fsys)
-	embeddedFS = fsys
-}
+func init() { api.SetStaticFS(webui.FS()) }

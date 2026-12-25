@@ -11,32 +11,13 @@ import (
 	"CommitIssues/internal/runstate"
 )
 
-// CombineRegionReplacement builds the complete replacement text for one
-// conflict region by merging every actionable resolution that targets a
-// collision inside that region.
-//
-// A single git conflict region frequently contains several structural
-// collisions (for example two functions on the ours side). Each AI suggestion
-// describes only its own collision, so applying any one replacement verbatim
-// as the whole-region replacement would silently delete the other collisions.
-// This helper starts from the region's "ours" text and splices every
-// collision's replacement into its exact original location, preserving
-// everything that was not explicitly resolved.
-//
-// It never guesses: when a collision cannot be located, the caller receives an
-// error and no write occurs. Fully nested collisions whose text was already
-// covered by an enclosing replacement are skipped by the splice helper.
-//
-// The returned slice contains every resolution that contributed to the
-// replacement (including res). Callers use it to require approval for the
-// whole region and to mark all contributing resolutions as applied.
+// CombineRegionReplacement builds the complete replacement text for one conflict region by merging every
+// actionable resolution that targets a collision inside that region.
 func CombineRegionReplacement(
 	run *runstate.Run,
 	analysis promptcontext.FileAnalysis,
 	res resolutions.Resolution,
 ) (string, []resolutions.Resolution, error) {
-	// A resolution without a region or collision identity is an explicit
-	// whole-region replacement (manual edit); it must not be recombined.
 	if res.RegionID == "" || res.CollisionKey == "" {
 		return res.Replacement, []resolutions.Resolution{res}, nil
 	}
@@ -44,7 +25,6 @@ func CombineRegionReplacement(
 		return "", nil, fmt.Errorf("apply: no run state available to combine region %s", res.RegionID)
 	}
 
-	// One resolution per collision key: the newest revision wins.
 	byKey := map[string]resolutions.Resolution{}
 	for _, cand := range run.ResolutionsFor(res.Repository, res.File) {
 		if cand.RegionID != res.RegionID || cand.CollisionKey == "" || !actionableResolution(cand) {
@@ -58,13 +38,8 @@ func CombineRegionReplacement(
 			byKey[cand.CollisionKey] = cand
 		}
 	}
-	// The resolution being previewed/applied always wins, including any edit
-	// the user made to its replacement before approving.
 	byKey[res.CollisionKey] = res
 
-	// With a single resolution for the region there is nothing to combine:
-	// the replacement already targets the whole region. Preserve the existing
-	// single-collision behavior and do not require suggestion metadata.
 	if len(byKey) <= 1 {
 		return res.Replacement, []resolutions.Resolution{res}, nil
 	}
@@ -88,9 +63,8 @@ func CombineRegionReplacement(
 		return "", nil, fmt.Errorf("apply: region %s has no stored ours content", res.RegionID)
 	}
 
-	// With multiple collisions in one region every sibling must be mappable
-	// to its original ours text; otherwise combining would silently drop a
-	// collision. Refuse to guess instead of writing a partial result.
+	// With multiple collisions in one region every sibling must be mappable to its original ours text;
+	// otherwise combining would silently drop a collision.
 	edits := make([]patch.ReplacementEdit, 0, len(keys))
 	participants := make([]resolutions.Resolution, 0, len(keys))
 	for _, key := range keys {
