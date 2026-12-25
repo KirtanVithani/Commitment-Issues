@@ -127,7 +127,7 @@
     "@types/vscode": "^1.80.0",
     "@types/node": "^18.0.0",
     "typescript": "^5.0.0",
-    "@typescript-eslint/eslint-plugin": "^6.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
     "@typescript-eslint/parser": "^6.0.0",
     "eslint": "^8.0.0"
   }
